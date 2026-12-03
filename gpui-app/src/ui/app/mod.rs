@@ -142,8 +142,11 @@ pub struct MqttXApp {
     sidebar_collapsed: bool,
     /// 上次窗口帧（大小/位置/最大化），bounds 观察器更新，随 ui-state 落盘
     last_window_frame: Option<WindowFrame>,
-    /// 窗口帧落盘防抖脏标记：拖动/缩放逐帧触发，停顿 500ms 后由泵统一写盘
-    bounds_dirty: bool,
+    /// 最近一次窗口帧变化的时刻：泵据此判断是否已静止满 500ms 才写盘
+    /// （schedule_debounced 无法取消已排定的定时器，靠静止检查抑制拖动期间的写盘）
+    last_bounds_change: Option<std::time::Instant>,
+    /// 窗口帧落盘防抖触发通道（观察器发令 + 泵重排用）
+    bounds_flush_tx: smol::channel::Sender<()>,
     /// 窗口帧观察订阅：随实体存活，drop 即取消
     _bounds_obs: gpui_kit::Subscription,
     /// 窗口帧落盘防抖泵
@@ -213,8 +216,10 @@ impl MqttXApp {
             },
         );
 
-        // 窗口帧落盘防抖泵：bounds 观察器逐帧触发，停顿 500ms 后统一写盘
-        // （拖动/缩放期间每帧写一次带 fsync 的小文件纯属浪费）
+        // 窗口帧落盘防抖泵：只有窗口连续静止满 500ms 才写盘。
+        // schedule_debounced 的定时器不可取消，拖动期间每次 bounds 变化都会排一个，
+        // 所以泵被唤醒后先检查静止时长，不足则按剩余时间重排（通道容量 1 自动合并）
+        const BOUNDS_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
         let (bounds_tx, bounds_rx) = smol::channel::bounded::<()>(1);
         let weak = cx.entity().downgrade();
         let bounds_pump = cx.spawn_in(
@@ -222,10 +227,19 @@ impl MqttXApp {
             async move |_this, cx: &mut gpui_kit::AsyncWindowContext| {
                 while bounds_rx.recv().await.is_ok() {
                     weak.update_in(cx, |app, _window, _cx| {
-                        if app.bounds_dirty {
-                            app.bounds_dirty = false;
-                            app.persist_ui_state();
+                        let Some(changed) = app.last_bounds_change else {
+                            return;
+                        };
+                        let elapsed = changed.elapsed();
+                        if elapsed < BOUNDS_QUIET {
+                            // 仍在拖动/缩放：按剩余静止时间重排检查
+                            app.engine.schedule_debounced(
+                                BOUNDS_QUIET - elapsed,
+                                app.bounds_flush_tx.clone(),
+                            );
+                            return;
                         }
+                        app.persist_ui_state();
                     })
                     .ok();
                 }
@@ -252,7 +266,7 @@ impl MqttXApp {
                     }
                     WindowBounds::Fullscreen(b) => to_frame(b),
                 });
-                app.bounds_dirty = true;
+                app.last_bounds_change = Some(std::time::Instant::now());
                 app.engine.schedule_debounced(
                     std::time::Duration::from_millis(500),
                     bounds_tx_obs.clone(),
@@ -606,7 +620,8 @@ impl MqttXApp {
             // 初始值取持久化的上次窗口帧：用户未拖动/缩放时（观察器未触发）
             // 落盘不得把它抹掉
             last_window_frame: ui_state.window,
-            bounds_dirty: false,
+            last_bounds_change: None,
+            bounds_flush_tx: bounds_tx,
             _bounds_obs: bounds_obs,
             _bounds_pump: bounds_pump,
         }

@@ -140,7 +140,7 @@ pub fn error_hint(raw: &str) -> Option<&'static str> {
     {
         return Some("err.unavailable");
     }
-    if has("packettoomlarge") {
+    if has("packettoolarge") {
         return Some("err.packet_too_large");
     }
     if has("refusedprotocolversion")
@@ -818,6 +818,12 @@ mod tests {
         assert_eq!(
             error_hint("Connection refused, return code: `ServerUnavailable`"),
             Some("err.unavailable")
+        );
+        // CodeRabbit 复审修正回归：PacketTooLarge 的小写是 packettoolarge
+        // （此前误写 packettoomlarge 导致该分类永不命中）
+        assert_eq!(
+            error_hint("Connection refused, return code: `PacketTooLarge`"),
+            Some("err.packet_too_large")
         );
         // v4 CONNACK 事件循环直接上报 Debug 串
         assert_eq!(error_hint("NotAuthorized"), Some("err.auth"));
