@@ -449,6 +449,7 @@ impl MqttXApp {
                             let app = app.clone();
                             let confirm_id = confirm_id.clone();
                             alert
+                                .centered()
                                 .title(i18n::t("sidebar.delete"))
                                 .description(SharedString::from(i18n::tf(
                                     "sidebar.delete_confirm",

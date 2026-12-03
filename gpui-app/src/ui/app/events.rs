@@ -221,9 +221,13 @@ impl MqttXApp {
     /// 消息到达后刷新对应工作区；用户按下「暂停」时跳过，
     /// 避免高频消息流不断把正在阅读的内容顶走（消息仍照常入环形缓冲）。
     fn notify_message_view(&self, connection_id: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.views.get(connection_id)
-            && !view.read(cx).is_paused()
-        {
+        let Some(view) = self.views.get(connection_id) else {
+            return;
+        };
+        if view.read(cx).is_paused() {
+            // 暂停滚动期间不重绘，但计数供横幅展示「后台已接收 N 条」
+            view.update(cx, |v, _| v.bump_paused_incoming());
+        } else {
             view.update(cx, |_, cx| cx.notify());
         }
     }

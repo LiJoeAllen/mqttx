@@ -341,6 +341,7 @@ impl MqttXApp {
                     }
                     window.open_alert_dialog(cx, move |alert, _, _| {
                         alert
+                            .centered()
                             .title(i18n::t("form.unsaved_title"))
                             .description(i18n::t("form.unsaved_body"))
                             .button_props(
@@ -396,6 +397,7 @@ impl MqttXApp {
                                     }
                                     window.open_alert_dialog(cx, move |alert, _, _| {
                                         alert
+                                            .centered()
                                             .title(i18n::t("form.unsaved_title"))
                                             .description(i18n::t("form.unsaved_body"))
                                             .button_props(
@@ -425,6 +427,11 @@ impl MqttXApp {
                                         Ok(cfg) => {
                                             // 已连接的连接改了关键参数，重连后才生效，先算好再保存
                                             let mut stale = false;
+                                            let name = cfg.name.clone();
+                                            let mut is_new = false;
+                                            let win = window.window_handle();
+                                            let app_weak = app_ok.clone();
+                                            let new_id = cfg.id.clone();
                                             app_ok
                                                 .update(cx, |app, cx| {
                                                     let connected = app.statuses.get(&cfg.id)
@@ -440,11 +447,45 @@ impl MqttXApp {
                                                     {
                                                         stale = true;
                                                     }
+                                                    // 保存前判断是否新建（保存后列表里就有了）
+                                                    is_new = app
+                                                        .connections
+                                                        .iter()
+                                                        .all(|c| c.id != cfg.id);
                                                     app.save_connection(cfg);
-                                                    cx.notify();
+                                                    // 新建的连接保存后直接打开工作区，
+                                                    // 省去「去侧栏再点一下」的一步
+                                                    if is_new {
+                                                        app.open_tab(&new_id, window, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
                                                 })
                                                 .ok();
+                                            // 新建的连接保存后直接打开工作区：open_tab 需要
+                                            // 窗口，defer 到当前分发栈之后执行，避免在窗口借用
+                                            // 期间重入实体更新
+                                            if is_new {
+                                                let app2 = app_weak.clone();
+                                                let id2 = new_id.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = win.update(cx, |_, window, cx| {
+                                                        if let Some(app) = app2.upgrade() {
+                                                            app.update(cx, |app, cx| {
+                                                                app.open_tab(&id2, window, cx)
+                                                            });
+                                                        }
+                                                    });
+                                                });
+                                            }
                                             window.close_dialog(cx);
+                                            window.push_notification(
+                                                Notification::success(i18n::tf(
+                                                    "conn.saved",
+                                                    &[("name", &name)],
+                                                )),
+                                                cx,
+                                            );
                                             if stale {
                                                 window.push_notification(
                                                     Notification::info(i18n::t(

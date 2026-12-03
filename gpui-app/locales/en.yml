@@ -1,5 +1,5 @@
-# MQTTX en 文案（rust-i18n：文件名即 locale，扁平 key: value）。
 # key = 语义标识符 ns.name；en/zh-CN 两文件键集合必须一致——单测强制。
+# MQTTX en 文案（rust-i18n：文件名即 locale，扁平 key: value）。
 "aliyun.access_key_id": "AccessKey ID"
 "aliyun.access_key_secret": "AccessKey Secret"
 "aliyun.auth_mode": "Auth mode"
@@ -60,6 +60,7 @@
 "common.text": "Text"
 "common.update": "Update"
 "conn.failed_toast": "Connect failed: {e}"
+"conn.saved": "Connection \"{name}\" saved"
 "connection.default_name": "New Connection"
 "connview.logs": "Logs"
 "connview.messages": "Messages"
@@ -234,6 +235,7 @@
 "msg.no_logs": "No logs yet"
 "msg.no_match": "No matching messages"
 "msg.pause_tooltip": "Pause message stream (messages keep arriving in background)"
+"msg.paused_banner": "Paused — {n} new messages received in background"
 "msg.payload": "Payload"
 "msg.payload_copied": "Payload copied"
 "msg.resume_tooltip": "Resume live scrolling"
@@ -288,6 +290,7 @@
 "pub.topic_required": "Publish topic cannot be empty"
 "pub.vars": "Variable injection"
 "pub.vars_count": "Variable injection ({n} placeholders)"
+"pub.vars_none": "No {{variable}} placeholders in topic or payload"
 "quick.public_hint": "Free public broker — connect instantly, no setup needed"
 "quick.public_name": "EMQX Public Broker"
 "quick.try_public": "Try the Public Broker"

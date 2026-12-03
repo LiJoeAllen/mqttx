@@ -482,6 +482,14 @@ impl ConnectionForm {
         };
         // 快照基线在实例成型后捕获一次（此时各控件已带初始值）
         this.initial_snapshot = this.snapshot(cx);
+        // 对话框打开即聚焦名称框：键盘路径第一步直达，不再多点一下。
+        // open_dialog 会先聚焦对话框自身的 focus_trap，必须 defer 一拍再抢回，
+        // 否则表单的焦点设置会被对话框覆盖
+        cx.defer_in(window, move |this, window, cx| {
+            let name_focus =
+                gpui_kit::component::input::AnyInputState::from(this.name.clone()).focus_handle(cx);
+            window.focus(&name_focus, cx);
+        });
         this
     }
 

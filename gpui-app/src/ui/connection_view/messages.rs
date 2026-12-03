@@ -651,11 +651,50 @@ impl ConnectionView {
                 )
         });
 
+        // 暂停横幅：暂停期间消息照常入缓冲，这里给出可见状态与就地恢复入口
+        let paused_banner = self.paused.then(|| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_1()
+                .bg(cx.theme().warning.alpha(0.12))
+                .child(
+                    gpui_kit::component::Icon::new(IconName::Pause)
+                        .xsmall()
+                        .text_color(cx.theme().warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(i18n::tf(
+                            "msg.paused_banner",
+                            &[("n", &self.paused_incoming)],
+                        )),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("msg-resume-{}", self.conn_id)))
+                        .icon(IconName::Play)
+                        .label(i18n::t("common.resume"))
+                        .ghost()
+                        .xsmall()
+                        .accessibility_label(i18n::t("common.resume"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.paused = false;
+                            this.paused_incoming = 0;
+                            cx.notify();
+                        })),
+                )
+        });
+
         v_flex()
             .flex_1()
             .min_w(px(0.))
             .h_full()
             .bg(cx.theme().background)
+            .when_some(paused_banner, |v, banner| v.child(banner))
             .child(
                 h_flex()
                     .h_11()
@@ -727,7 +766,6 @@ impl ConnectionView {
                         let export_disabled = total == 0;
                         Button::new(SharedString::from(format!("msg-export-{}", self.conn_id)))
                             .icon(IconName::Download)
-                            .label(i18n::t("msg.export"))
                             .ghost()
                             .small()
                             .disabled(export_disabled)
@@ -769,11 +807,6 @@ impl ConnectionView {
                             } else {
                                 IconName::Pause
                             })
-                            .label(if paused {
-                                i18n::t("common.resume")
-                            } else {
-                                i18n::t("common.pause")
-                            })
                             .ghost()
                             .small()
                             .when(paused, |b| b.selected(true))
@@ -789,6 +822,9 @@ impl ConnectionView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.paused = !this.paused;
+                                if !this.paused {
+                                    this.paused_incoming = 0;
+                                }
                                 cx.notify();
                             }))
                     })
@@ -800,7 +836,6 @@ impl ConnectionView {
                         let empty = total == 0;
                         Button::new(SharedString::from(format!("msg-clear-{}", self.conn_id)))
                             .icon(IconName::Eraser)
-                            .label(i18n::t("common.clear"))
                             .ghost()
                             .small()
                             .disabled(empty)
@@ -814,6 +849,7 @@ impl ConnectionView {
                                     let weak = weak.clone();
                                     let clear_id = clear_id.clone();
                                     alert
+                                        .centered()
                                         .title(i18n::t("msg.clear_title"))
                                         .description(i18n::t("msg.clear_confirm"))
                                         .button_props(

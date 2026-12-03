@@ -347,6 +347,7 @@ impl PresetsDialog {
             let weak = weak.clone();
             let pid = pid.clone();
             alert
+                .centered()
                 .title(i18n::t("pub.delete_title"))
                 .description(i18n::tf("pub.delete_confirm", &[("name", &pname)]))
                 .button_props(

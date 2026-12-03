@@ -188,6 +188,8 @@ pub struct ConnectionView {
     detail_format: DetailFormat,
     /// 消息流暂停滚动：消息照常入环形缓冲，仅不再触发本视图重绘
     paused: bool,
+    /// 暂停滚动期间后台到达的新消息数（恢复时清零，横幅展示用）
+    paused_incoming: u64,
     /// 订阅面板抽屉收起状态（会话内有效）
     subs_collapsed: bool,
     /// 底部发布栏抽屉收起状态（会话内有效）
@@ -271,6 +273,7 @@ impl ConnectionView {
             msg_dir: DirFilter::All,
             detail_format: DetailFormat::Auto,
             paused: false,
+            paused_incoming: 0,
             subs_collapsed: false,
             publish_collapsed: false,
             preset_name,
@@ -298,6 +301,11 @@ impl ConnectionView {
     /// 消息流是否处于暂停滚动状态（引擎事件泵据此决定是否刷新本视图）。
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// 暂停滚动期间收到新消息：由事件泵调用，计数供暂停横幅展示。
+    pub fn bump_paused_incoming(&mut self) {
+        self.paused_incoming += 1;
     }
 
     /// 当前是否处于日志面板（引擎日志事件据此决定是否刷新本视图）。

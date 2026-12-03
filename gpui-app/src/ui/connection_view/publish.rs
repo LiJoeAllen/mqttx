@@ -296,10 +296,13 @@ impl ConnectionView {
                         .ghost()
                         .small()
                         .when(show_vars, |b| b.selected(true))
+                        // 负载/主题中没有 {{变量}} 时面板无内容可展开，
+                        // 禁用并说明原因，避免点了没反应
+                        .disabled(count == 0)
                         .tooltip(if count > 0 {
                             i18n::tf("pub.vars_count", &[("n", &count)])
                         } else {
-                            i18n::t("pub.vars").to_string()
+                            i18n::t("pub.vars_none").to_string()
                         })
                         .accessibility_label(i18n::t("pub.vars").to_string())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -501,6 +504,7 @@ impl ConnectionView {
                                                 let weak = weak.clone();
                                                 let pid = pid.clone();
                                                 alert
+                                                    .centered()
                                                     .title(i18n::t("pub.delete_title"))
                                                     .description(i18n::tf(
                                                         "pub.delete_confirm",
