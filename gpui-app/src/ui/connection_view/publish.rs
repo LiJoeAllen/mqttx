@@ -318,13 +318,13 @@ impl ConnectionView {
                         .child(
                             Switch::new("retain")
                                 .checked(retain)
-                                .accessibility_label(i18n::t("common.retain"))
+                                .accessibility_label("Retain")
                                 .on_change(cx.listener(|this, v, _, cx| {
                                     this.retain = *v;
                                     cx.notify();
                                 })),
                         )
-                        .child(div().text_xs().child(i18n::t("common.retain"))),
+                        .child(div().text_xs().child("Retain")),
                 )
                 .when(is_v5, |h| {
                     h.child(

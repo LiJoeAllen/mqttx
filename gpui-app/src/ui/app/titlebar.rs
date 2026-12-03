@@ -113,7 +113,6 @@ impl MqttXApp {
                                 .dropdown_menu(move |menu, _, _| {
                                     let w1 = app_weak.clone();
                                     let w2 = app_weak.clone();
-                                    let w3 = app_weak.clone();
                                     menu.item(
                                         PopupMenuItem::new(i18n::t("titlebar.aliyun")).on_click(
                                             move |_, window, cx| {
@@ -162,15 +161,6 @@ impl MqttXApp {
                                         },
                                     ))
                                     .separator()
-                                    .item(PopupMenuItem::new(i18n::t("shortcut.open")).on_click(
-                                        move |_, window, cx| {
-                                            if let Some(entity) = w3.upgrade() {
-                                                crate::ui::dialogs::shortcuts_dialog::open(
-                                                    entity, window, cx,
-                                                );
-                                            }
-                                        },
-                                    ))
                                     .item(
                                         PopupMenuItem::new(i18n::t("titlebar.settings")).on_click(
                                             move |_, window, cx| {

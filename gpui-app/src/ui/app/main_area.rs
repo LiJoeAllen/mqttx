@@ -2,7 +2,7 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{Context, IntoElement, SharedString, Window, div, px};
 
 use crate::ui::IconName;
@@ -44,32 +44,15 @@ impl MqttXApp {
                         .child(i18n::t("tab.welcome_hint")),
                 )
                 .child(
-                    h_flex()
-                        .gap_2()
+                    Button::new("empty-new")
+                        .icon(IconName::Plus)
+                        .label(i18n::t("titlebar.new_connection"))
+                        .outline()
+                        .small()
                         .mt_1()
-                        .child(
-                            Button::new("empty-new")
-                                .icon(IconName::Plus)
-                                .label(i18n::t("titlebar.new_connection"))
-                                .outline()
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_connection_form(None, window, cx);
-                                })),
-                        )
-                        // 新用户零配置入口：一键创建并连接公共 broker
-                        .child(
-                            Button::new("empty-public")
-                                .icon(IconName::Zap)
-                                .label(i18n::t("quick.try_public"))
-                                .primary()
-                                .small()
-                                .tooltip(i18n::t("quick.public_hint"))
-                                .accessibility_label(i18n::t("quick.try_public"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.quick_start_public(window, cx);
-                                })),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_connection_form(None, window, cx);
+                        })),
                 )
                 .into_any_element();
         }

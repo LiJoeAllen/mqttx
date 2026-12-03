@@ -239,21 +239,6 @@ pub struct UiState {
     /// 连接侧栏抽屉是否收起（抽屉式折叠，Ctrl+B 切换）
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    /// 上次的窗口大小/位置与最大化状态，重启后恢复
-    #[serde(default)]
-    pub window: Option<WindowFrame>,
-}
-
-/// 窗口帧：原点 + 大小（逻辑像素）+ 是否最大化。
-/// 恢复时按主屏可见区域收敛，避免换了显示器后窗口跑出屏外。
-#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub struct WindowFrame {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    #[serde(default)]
-    pub maximized: bool,
 }
 
 impl Default for Storage {
@@ -325,112 +310,6 @@ pub fn import_connections_from(path: &Path) -> Result<Vec<ConnectionConfig>, Str
     Ok(conns)
 }
 
-// ── 消息导出（JSON / CSV） ───────────────────────────────────────────────────
-
-/// 消息导出格式：JSON 结构化留存，CSV 供表格/Excel 分析。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageExportFormat {
-    Json,
-    Csv,
-}
-
-impl MessageExportFormat {
-    /// 保存对话框的默认文件名、过滤器标签与扩展名。
-    pub fn file_spec(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::Json => ("messages-export.json", "JSON", "json"),
-            Self::Csv => ("messages-export.csv", "CSV", "csv"),
-        }
-    }
-}
-
-/// 导出的时间格式：本地时区完整日期 + 毫秒，与日志面板一致，排序即时间序。
-fn export_time(ts_ms: i64) -> String {
-    use chrono::TimeZone as _;
-    chrono::Local
-        .timestamp_millis_opt(ts_ms)
-        .single()
-        .map(|t| t.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-        .unwrap_or_default()
-}
-
-/// JSON 导出用的可序列化视图（MqttRecord 本身不实现 Serialize）。
-#[derive(serde::Serialize)]
-struct ExportedMessage {
-    time: String,
-    timestamp_ms: i64,
-    /// "received" / "published"，语言中性，便于脚本处理
-    direction: &'static str,
-    qos: u8,
-    retain: bool,
-    topic: String,
-    payload: String,
-}
-
-fn export_row(record: &crate::model::MqttRecord) -> ExportedMessage {
-    ExportedMessage {
-        time: export_time(record.timestamp),
-        timestamp_ms: record.timestamp,
-        direction: match record.direction {
-            crate::model::Direction::Received => "received",
-            crate::model::Direction::Published => "published",
-        },
-        qos: record.qos,
-        retain: record.retain,
-        topic: record.topic.to_string(),
-        payload: record.payload.to_string(),
-    }
-}
-
-/// 导出消息为 JSON 数组（UTF-8 无 BOM，缩进格式化）。
-pub fn export_messages_to(path: &Path, records: &[crate::model::MqttRecord]) -> Result<(), String> {
-    let rows: Vec<ExportedMessage> = records.iter().map(export_row).collect();
-    let text = serde_json::to_string_pretty(&rows)
-        .map_err(|e| crate::ui::i18n::tf("io.err_export", &[("e", &e.to_string())]))?;
-    std::fs::write(path, text).map_err(|e| {
-        crate::ui::i18n::tf(
-            "io.err_write",
-            &[("p", &path.display().to_string()), ("e", &e.to_string())],
-        )
-    })
-}
-
-/// RFC 4180 字段转义：含逗号/引号/换行时加引号并把内部引号翻倍。
-fn csv_field(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
-/// 导出消息为 CSV（UTF-8 带 BOM，Excel 直接打开中文不乱码）。
-/// 负载按文本写入（非文本负载入库时已是 lossy 文本），内嵌换行由引号包裹。
-pub fn export_messages_csv_to(
-    path: &Path,
-    records: &[crate::model::MqttRecord],
-) -> Result<(), String> {
-    let mut out = String::from("\u{feff}time,direction,qos,retain,topic,payload\n");
-    for r in records {
-        let row = export_row(r);
-        out.push_str(&format!(
-            "{},{},{},{},{},{}\n",
-            csv_field(&row.time),
-            csv_field(row.direction),
-            row.qos,
-            row.retain,
-            csv_field(&row.topic),
-            csv_field(&row.payload),
-        ));
-    }
-    std::fs::write(path, out).map_err(|e| {
-        crate::ui::i18n::tf(
-            "io.err_write",
-            &[("p", &path.display().to_string()), ("e", &e.to_string())],
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,70 +375,6 @@ mod tests {
         let err = import_connections_from(&path).expect_err("空 id 应报错");
         assert!(err.contains("第 2 项"), "错误应定位到序号: {err}");
         assert!(err.contains("id"), "错误应说明 id 为空: {err}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// 构造一条测试消息记录。
-    fn sample_record(topic: &str, payload: &str) -> crate::model::MqttRecord {
-        crate::model::MqttRecord {
-            seq: 1,
-            connection_id: std::sync::Arc::from("conn-1"),
-            direction: crate::model::Direction::Received,
-            topic: std::sync::Arc::from(topic),
-            payload: std::sync::Arc::from(payload),
-            qos: 1,
-            retain: false,
-            timestamp: 1_700_000_000_000,
-            user_properties: Default::default(),
-            content_type: None,
-            response_topic: None,
-            correlation_data: None,
-            message_expiry_interval: None,
-            subscription_identifier: None,
-            payload_truncated: false,
-            raw_bytes: None,
-            preview: std::sync::Arc::from(""),
-        }
-    }
-
-    #[test]
-    fn export_messages_json_rows() {
-        let path = temp_path("messages.json");
-        let records = [
-            sample_record("a/b", "hello"),
-            sample_record("c/d", "{\"x\":1}"),
-        ];
-        export_messages_to(&path, &records).expect("JSON 导出应成功");
-        let text = std::fs::read_to_string(&path).expect("读回导出文件");
-        assert!(!text.starts_with('\u{feff}'), "JSON 不应带 BOM");
-        let rows: serde_json::Value = serde_json::from_str(&text).expect("应为合法 JSON");
-        assert_eq!(rows.as_array().unwrap().len(), 2);
-        assert_eq!(rows[0]["direction"], "received");
-        assert_eq!(rows[0]["topic"], "a/b");
-        assert_eq!(rows[0]["payload"], "hello");
-        assert_eq!(rows[0]["qos"], 1);
-        assert_eq!(rows[0]["timestamp_ms"], 1_700_000_000_000i64);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn export_messages_csv_escapes_and_has_bom() {
-        let path = temp_path("messages.csv");
-        let records = [
-            sample_record("t,1", "plain"),
-            sample_record("t\"2", "line1\nline2"),
-        ];
-        export_messages_csv_to(&path, &records).expect("CSV 导出应成功");
-        let text = std::fs::read_to_string(&path).expect("读回导出文件");
-        assert!(
-            text.starts_with('\u{feff}'),
-            "CSV 应带 BOM（Excel 中文兼容）"
-        );
-        assert!(text.contains("time,direction,qos,retain,topic,payload\n"));
-        // 逗号主题加引号、内部引号翻倍、内嵌换行保留在引号字段里
-        assert!(text.contains("\"t,1\""), "含逗号主题应加引号: {text}");
-        assert!(text.contains("\"t\"\"2\""), "引号应翻倍: {text}");
-        assert!(text.contains("\"line1\nline2\""), "内嵌换行应包裹: {text}");
         let _ = std::fs::remove_file(&path);
     }
 

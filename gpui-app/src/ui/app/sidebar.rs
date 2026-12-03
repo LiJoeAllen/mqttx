@@ -85,10 +85,9 @@ impl MqttXApp {
                 .copied()
                 .unwrap_or(ConnectionStatus::Disconnected);
             // Error 状态把失败原因直接展示在行内（截断防溢出）：
-            // 只有一个红点时用户必须点进 tab 才知道为什么失败。
-            // 文案经 error_display 归一化为可操作提示
+            // 只有一个红点时用户必须点进 tab 才知道为什么失败
             let error_line = matches!(status, ConnectionStatus::Error)
-                .then(|| self.error_display(&conn.id))
+                .then(|| self.errors.get(&conn.id).cloned())
                 .flatten();
             let active = self.active_tab.as_deref() == Some(conn.id.as_str());
             let name = conn.name.clone();
@@ -171,18 +170,6 @@ impl MqttXApp {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(i18n::t("sidebar.empty")),
-                )
-                // 新用户零配置入口：一键创建并连接公共 broker，立即体验收发链路
-                .child(
-                    Button::new("sidebar-empty-public")
-                        .label(i18n::t("quick.try_public"))
-                        .outline()
-                        .small()
-                        .tooltip(i18n::t("quick.public_hint"))
-                        .accessibility_label(i18n::t("quick.try_public"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.quick_start_public(window, cx);
-                        })),
                 )
         } else if shown == 0 {
             v_flex()

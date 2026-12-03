@@ -4,11 +4,8 @@ use crate::ui::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{h_flex, notification::Notification, v_flex};
 use gpui_kit::{ClipboardItem, Context, IntoElement, SharedString, div, px};
-
-use crate::store::MessageExportFormat;
 
 use crate::model::{
     ConnectionStatus, Direction, LogLevel, MAX_PAYLOAD_RETAIN, MqttRecord, Subscription,
@@ -47,16 +44,9 @@ impl ConnectionView {
             ConnectionStatus::Error => cx.theme().danger,
             ConnectionStatus::Disconnected => cx.theme().muted_foreground,
         };
-        // Error 状态把失败原因展示出来，避免只有「错误」二字无从排查：
-        // 文案经归因化给出可操作提示；原始错误串保留在连接按钮的 tooltip 里供排查
-        let error_display = error
-            .as_ref()
-            .map(|raw| match crate::mqtt::error_hint(raw) {
-                Some(key) => i18n::t(key).to_string(),
-                None => raw.clone(),
-            });
+        // Error 状态把失败原因展示出来，避免只有「错误」二字无从排查
         let error_hint = matches!(status, ConnectionStatus::Error)
-            .then_some(error_display.clone())
+            .then(|| error.clone())
             .flatten();
 
         h_flex()
@@ -113,7 +103,7 @@ impl ConnectionView {
                     // Connecting 期间禁用，避免重复点击重启连接流程
                     .disabled(connecting)
                     .small()
-                    .when_some(error.clone(), |b, e| b.tooltip(e))
+                    .when_some(error_hint.clone(), |b, e| b.tooltip(e))
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         // Connecting 期间（按钮禁用之外再兜一层）不响应，防止重复 connect 重启流程
                         let connecting = this
@@ -573,21 +563,6 @@ impl ConnectionView {
             }
         }
 
-        // 收发统计（累计条数 + 最近 5 秒速率）；尚无消息时整段隐藏
-        let stats_line = self
-            .with_app(cx, |app| {
-                let s = app.msg_stats.get(conn.as_str())?;
-                if s.rx_total + s.tx_total == 0 {
-                    return None;
-                }
-                let rate = s.rate_per_sec(chrono::Local::now().timestamp_millis());
-                Some(i18n::tf(
-                    "msg.stats",
-                    &[("rx", &s.rx_total), ("tx", &s.tx_total), ("rate", &rate)],
-                ))
-            })
-            .flatten();
-
         // 方向过滤 seg
         let dir_group = ButtonGroup::new(SharedString::from(format!("msg-dir-{}", self.conn_id)))
             .compact()
@@ -698,16 +673,6 @@ impl ConnectionView {
                             // 计数显示过滤命中总数，不受渲染截断影响
                             .child(i18n::tf("msg.count", &[("n", &matched_total)])),
                     )
-                    // 收发统计：累计条数 + 最近 5 秒速率（无消息时隐藏）
-                    .when_some(stats_line, |h, line| {
-                        h.child(
-                            div()
-                                .text_xs()
-                                .px_1p5()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(line),
-                        )
-                    })
                     .when(matched_total > records.len(), |h| {
                         h.child(
                             div()
@@ -719,45 +684,6 @@ impl ConnectionView {
                                     &[("n", &MAX_RENDERED_MESSAGES)],
                                 )),
                         )
-                    })
-                    .child({
-                        // 导出当前过滤后的消息：JSON 结构化留存 / CSV 表格分析。
-                        // 导出走全量过滤命中，不受 300 条渲染上限约束
-                        let view_weak = cx.weak_entity();
-                        let export_disabled = total == 0;
-                        Button::new(SharedString::from(format!("msg-export-{}", self.conn_id)))
-                            .icon(IconName::Download)
-                            .label(i18n::t("msg.export"))
-                            .ghost()
-                            .small()
-                            .disabled(export_disabled)
-                            .tooltip(i18n::t("msg.export_tooltip"))
-                            .accessibility_label(i18n::t("msg.export_tooltip"))
-                            .dropdown_menu(move |menu, _, _| {
-                                let mut m = menu;
-                                for (fmt, label) in [
-                                    (MessageExportFormat::Json, i18n::t("msg.export_json")),
-                                    (MessageExportFormat::Csv, i18n::t("msg.export_csv")),
-                                ] {
-                                    let vw = view_weak.clone();
-                                    m = m.item(PopupMenuItem::new(label).on_click(
-                                        move |_, window, cx| {
-                                            vw.update(cx, |v, cx| {
-                                                let records = v.collect_export_records(cx);
-                                                if let Some(app) = v.app.upgrade() {
-                                                    app.update(cx, |app, cx| {
-                                                        app.export_messages(
-                                                            records, fmt, window, cx,
-                                                        )
-                                                    });
-                                                }
-                                            })
-                                            .ok();
-                                        },
-                                    ));
-                                }
-                                m
-                            })
                     })
                     .child({
                         // 暂停滚动：高频消息流下锁定当前画面以便阅读/展开，
@@ -844,39 +770,6 @@ impl ConnectionView {
                     }),
             )
             .child(body)
-    }
-
-    /// 收集当前过滤条件命中的全部消息（导出用）。
-    /// 与 render_messages 的过滤规则保持一致，但不受 300 条渲染上限约束。
-    pub(super) fn collect_export_records(&self, cx: &App) -> Vec<MqttRecord> {
-        let query = self.filter.read(cx).value().to_lowercase();
-        let conn = self.conn_id.clone();
-        let dir = self.msg_dir;
-        let sub_filter = self.sub_filter.clone();
-        self.with_app(cx, |app| {
-            let Some(m) = app.messages.get(conn.as_str()) else {
-                return Vec::new();
-            };
-            m.iter()
-                .rev()
-                .filter(|r| {
-                    let dir_ok = match dir {
-                        DirFilter::All => true,
-                        DirFilter::Received => r.direction == Direction::Received,
-                        DirFilter::Published => r.direction == Direction::Published,
-                    };
-                    let query_ok = query.is_empty()
-                        || contains_ignore_case(&r.topic, &query)
-                        || contains_ignore_case(&r.payload, &query);
-                    let sub_ok = sub_filter
-                        .as_deref()
-                        .is_none_or(|f| topic_matches(f, &r.topic));
-                    dir_ok && query_ok && sub_ok
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
     }
 
     pub(super) fn render_logs(&self, cx: &mut Context<Self>) -> impl IntoElement {
