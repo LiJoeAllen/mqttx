@@ -95,6 +95,8 @@ pub struct ConnectionForm {
     field_errors: RefCell<HashMap<&'static str, String>>,
 
     testing: bool,
+    /// 构造完成时的全字段快照：取消/关闭时比对判断是否有未保存更改
+    initial_snapshot: String,
     _subs: Vec<Subscription>,
 }
 
@@ -102,6 +104,68 @@ impl ConnectionForm {
     /// 对话框 footer 的测试按钮需要读取测试进行中的状态。
     pub fn is_testing(&self) -> bool {
         self.testing
+    }
+
+    /// 表单是否被修改过：与构造完成时的全字段快照逐项比对。
+    /// 不依赖逐字段事件埋点——30+ 个字段一处比对即可，取消/关闭路径调用。
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.snapshot(cx) != self.initial_snapshot
+    }
+
+    /// 全字段快照：输入框文本 + 下拉选中项 + 开关布尔值。
+    /// show_*（高级分组折叠状态）是纯 UI 状态，不计入。
+    fn snapshot(&self, cx: &App) -> String {
+        let inputs = [
+            &self.name,
+            &self.host,
+            &self.port,
+            &self.path,
+            &self.client_id,
+            &self.username,
+            &self.password,
+            &self.keep_alive,
+            &self.session_expiry,
+            &self.receive_max,
+            &self.max_packet,
+            &self.topic_alias,
+            &self.conn_timeout,
+            &self.max_reconnect,
+            &self.ssl_ca,
+            &self.ssl_client_cert,
+            &self.ssl_client_key,
+            &self.group_new,
+            &self.will_topic,
+            &self.will_payload,
+            &self.will_content_type,
+            &self.will_response_topic,
+        ];
+        let selects = [
+            &self.protocol,
+            &self.transport,
+            &self.will_qos,
+            &self.group_select,
+        ];
+        let bools = [
+            self.clean_start,
+            self.auto_resubscribe,
+            self.auto_reconnect,
+            self.auto_connect,
+            self.will_enabled,
+            self.will_retain,
+            self.ssl_ignore_ca,
+        ];
+        let mut out = String::new();
+        for e in inputs {
+            out.push_str(&self.val(e, cx));
+            out.push('');
+        }
+        for s in selects {
+            out.push_str(&format!("{:?}", s.read(cx).selected_value()));
+        }
+        for b in bools {
+            out.push(if b { '1' } else { '0' });
+        }
+        out
     }
 }
 
@@ -365,7 +429,7 @@ impl ConnectionForm {
             );
         }
 
-        Self {
+        let mut this = Self {
             engine,
             editing_id,
             created_at,
@@ -414,7 +478,11 @@ impl ConnectionForm {
                 subs.extend(err_subs);
                 subs
             },
-        }
+            initial_snapshot: String::new(),
+        };
+        // 快照基线在实例成型后捕获一次（此时各控件已带初始值）
+        this.initial_snapshot = this.snapshot(cx);
+        this
     }
 
     fn val(&self, e: &Entity<InputState>, cx: &App) -> String {
@@ -963,6 +1031,20 @@ impl Render for ConnectionForm {
             .max_h(px(560.))
             .overflow_y_scrollbar()
             .pr_1()
+            // 有未保存更改时拦截 Esc：停在表单层（焦点在任一输入框时事件先
+            // 冒泡到这里），阻止对话框层的 Esc 关闭绑定，防止 20+ 字段被
+            // 一键丢弃；无更改时 Esc 照常关闭对话框
+            .on_key_down(
+                cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" && this.is_dirty(cx) {
+                        cx.stop_propagation();
+                        window.push_notification(
+                            Notification::warning(i18n::t("form.unsaved_toast")),
+                            cx,
+                        );
+                    }
+                }),
+            )
             // ── 基本信息（始终展开） ──
             .child(section(
                 i18n::t("form.basics"),
@@ -1291,7 +1373,7 @@ impl Render for ConnectionForm {
                             )
                             .child(self.switch_row(
                                 "will_retain",
-                                "Retain",
+                                i18n::t("common.retain"),
                                 self.will_retain,
                                 cx,
                             ))

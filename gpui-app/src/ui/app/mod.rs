@@ -18,8 +18,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Window, WindowBounds, div, px,
 };
 
 use crate::aliyun::AliyunPreset;
@@ -28,7 +29,7 @@ use crate::model::{
     PublishPreset, Subscription, ThemeModePref,
 };
 use crate::mqtt::MqttEngine;
-use crate::store::{Storage, UiState};
+use crate::store::{Storage, UiState, WindowFrame};
 use crate::ui::connection_view::ConnectionView;
 use crate::ui::i18n::{self, Lang};
 use crate::update;
@@ -110,6 +111,8 @@ pub struct MqttXApp {
     pub errors: HashMap<String, String>,
     /// 每连接消息环形缓冲：键为驻留后的连接 ID，条数 + 字节预算双重约束
     pub messages: HashMap<Arc<str>, MessageRing>,
+    /// 每连接收发统计（累计条数 + 最近 5 秒滑窗速率），随消息入缓冲累加
+    pub msg_stats: HashMap<Arc<str>, crate::model::MsgStats>,
     /// Arc 共享：日志面板每帧最多克隆 3000 条，深拷贝会让渲染线程每秒
     /// 产生数十万次 String 堆分配；改 Arc 后仅增加引用计数
     pub logs: VecDeque<Arc<LogEntry>>,
@@ -137,6 +140,14 @@ pub struct MqttXApp {
     pinned: bool,
     /// 连接侧栏抽屉收起状态（Ctrl+B / rail 按钮切换，随 ui-state 持久化）
     sidebar_collapsed: bool,
+    /// 上次窗口帧（大小/位置/最大化），bounds 观察器更新，随 ui-state 落盘
+    last_window_frame: Option<WindowFrame>,
+    /// 窗口帧落盘防抖脏标记：拖动/缩放逐帧触发，停顿 500ms 后由泵统一写盘
+    bounds_dirty: bool,
+    /// 窗口帧观察订阅：随实体存活，drop 即取消
+    _bounds_obs: gpui_kit::Subscription,
+    /// 窗口帧落盘防抖泵
+    _bounds_pump: gpui_kit::Task<()>,
 }
 
 impl MqttXApp {
@@ -201,6 +212,53 @@ impl MqttXApp {
                 }
             },
         );
+
+        // 窗口帧落盘防抖泵：bounds 观察器逐帧触发，停顿 500ms 后统一写盘
+        // （拖动/缩放期间每帧写一次带 fsync 的小文件纯属浪费）
+        let (bounds_tx, bounds_rx) = smol::channel::bounded::<()>(1);
+        let weak = cx.entity().downgrade();
+        let bounds_pump = cx.spawn_in(
+            window,
+            async move |_this, cx: &mut gpui_kit::AsyncWindowContext| {
+                while bounds_rx.recv().await.is_ok() {
+                    weak.update_in(cx, |app, _window, _cx| {
+                        if app.bounds_dirty {
+                            app.bounds_dirty = false;
+                            app.persist_ui_state();
+                        }
+                    })
+                    .ok();
+                }
+            },
+        );
+
+        // 窗口大小/位置记忆：bounds 变化时更新内存中的窗口帧，防抖落盘
+        let bounds_obs = {
+            let bounds_tx_obs = bounds_tx.clone();
+            cx.observe_window_bounds(window, move |app, window, _cx| {
+                let to_frame = |b: Bounds<Pixels>| WindowFrame {
+                    x: b.origin.x.as_f32(),
+                    y: b.origin.y.as_f32(),
+                    width: b.size.width.as_f32(),
+                    height: b.size.height.as_f32(),
+                    maximized: false,
+                };
+                app.last_window_frame = Some(match window.window_bounds() {
+                    WindowBounds::Windowed(b) => to_frame(b),
+                    WindowBounds::Maximized(b) => {
+                        let mut f = to_frame(b);
+                        f.maximized = true;
+                        f
+                    }
+                    WindowBounds::Fullscreen(b) => to_frame(b),
+                });
+                app.bounds_dirty = true;
+                app.engine.schedule_debounced(
+                    std::time::Duration::from_millis(500),
+                    bounds_tx_obs.clone(),
+                );
+            })
+        };
 
         // OTA：清理上次自更新遗留文件；开启自动检查则后台静默检查并下载，
         // 下载完成后弹对话框征得同意再安装（不自动重启）。
@@ -528,6 +586,7 @@ impl MqttXApp {
             statuses: HashMap::new(),
             errors: HashMap::new(),
             messages: HashMap::new(),
+            msg_stats: HashMap::new(),
             logs: VecDeque::with_capacity(MAX_LOGS),
             seq: 0,
             // 标签恢复统一走下方 defer 的 open_tab（负责创建视图实体），
@@ -544,6 +603,12 @@ impl MqttXApp {
             _appearance_obs: appearance_obs,
             pinned: false,
             sidebar_collapsed: ui_state.sidebar_collapsed,
+            // 初始值取持久化的上次窗口帧：用户未拖动/缩放时（观察器未触发）
+            // 落盘不得把它抹掉
+            last_window_frame: ui_state.window,
+            bounds_dirty: false,
+            _bounds_obs: bounds_obs,
+            _bounds_pump: bounds_pump,
         }
     }
 

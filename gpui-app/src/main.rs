@@ -74,12 +74,50 @@ fn main() {
             // 官方捆绑主题预设注册（bootstrap 阶段，窗口创建前）
             mqttx_desktop::init_themes(cx);
 
+            // 窗口大小/位置记忆：优先恢复上次窗口帧（含最大化状态），
+            // 无记录或字段异常时回退默认 1440×900 居中
+            let saved_frame = mqttx_desktop::store::Storage::new().load_ui_state().window;
+            let restored = saved_frame.map(|f| {
+                (
+                    Bounds {
+                        origin: point(px(f.x), px(f.y)),
+                        size: size(px(f.width.max(320.)), px(f.height.max(240.))),
+                    },
+                    f.maximized,
+                )
+            });
+            let bounds = match restored {
+                Some((mut b, maximized)) => {
+                    // 按主屏可见区域收敛：换了显示器/驱动重置后原坐标可能跑出屏外
+                    if let Some(display) = cx.primary_display() {
+                        let visible = display.visible_bounds();
+                        b.size = size(
+                            b.size.width.max(px(320.)).min(visible.size.width),
+                            b.size.height.max(px(240.)).min(visible.size.height),
+                        );
+                        // Pixels 只实现 PartialOrd，用 max/min 组合替代 clamp
+                        b.origin.x = b
+                            .origin
+                            .x
+                            .max(visible.origin.x)
+                            .min(visible.origin.x + visible.size.width - b.size.width);
+                        b.origin.y = b
+                            .origin
+                            .y
+                            .max(visible.origin.y)
+                            .min(visible.origin.y + visible.size.height - b.size.height);
+                    }
+                    if maximized {
+                        WindowBounds::Maximized(b)
+                    } else {
+                        WindowBounds::Windowed(b)
+                    }
+                }
+                _ => WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx)),
+            };
+
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1440.), px(900.)),
-                    cx,
-                ))),
+                window_bounds: Some(bounds),
                 ..TitleBar::window_options()
             };
 
