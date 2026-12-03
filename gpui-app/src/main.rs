@@ -88,8 +88,19 @@ fn main() {
             });
             let bounds = match restored {
                 Some((mut b, maximized)) => {
-                    // 按主屏可见区域收敛：换了显示器/驱动重置后原坐标可能跑出屏外
-                    if let Some(display) = cx.primary_display() {
+                    // 恢复目标显示器：优先选保存矩形的中心落在的显示器（多显示器
+                    // 场景完整保留原位置）；找不到（显示器已断开/坐标漂移）才回退
+                    // 主屏。两种情况都按目标屏可见区域收敛，防跑出屏外
+                    let center = point(
+                        b.origin.x + b.size.width / 2.,
+                        b.origin.y + b.size.height / 2.,
+                    );
+                    let display = cx
+                        .displays()
+                        .into_iter()
+                        .find(|d| d.bounds().contains(&center))
+                        .or_else(|| cx.primary_display());
+                    if let Some(display) = display {
                         let visible = display.visible_bounds();
                         b.size = size(
                             b.size.width.max(px(320.)).min(visible.size.width),

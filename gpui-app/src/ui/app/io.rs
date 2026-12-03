@@ -147,8 +147,9 @@ impl MqttXApp {
 
     // ── 消息导出 ────────────────────────────────────────────────────────────
 
-    /// 导出当前工作区过滤后的消息（JSON/CSV）。原生保存对话框 + 后台线程写盘，
-    /// 与连接导出共用同一套对话框管线；无消息时提示并跳过弹窗。
+    /// 导出当前工作区过滤后的消息（JSON/CSV）。原生保存对话框与序列化/写盘
+    /// 都在后台线程完成（消息缓冲上限 32MiB，主线程格式化大导出会卡帧），
+    /// 主线程只负责收结果弹通知；无消息时提示并跳过弹窗。
     pub fn export_messages(
         &mut self,
         records: Vec<crate::model::MqttRecord>,
@@ -176,24 +177,37 @@ impl MqttXApp {
                 let Some(path) = path else {
                     return; // 用户取消
                 };
-                let result = match fmt {
-                    crate::store::MessageExportFormat::Json => {
-                        crate::store::export_messages_to(&path, &records)
-                    }
-                    crate::store::MessageExportFormat::Csv => {
-                        crate::store::export_messages_csv_to(&path, &records)
-                    }
-                };
-                match result {
-                    Ok(()) => window.push_notification(
-                        Notification::success(i18n::tf(
-                            "io.msg_exported",
-                            &[("n", &count), ("path", &path.display())],
-                        )),
-                        cx,
-                    ),
-                    Err(e) => window.push_notification(Notification::error(e), cx),
-                }
+                // 序列化 + fs::write 在独立线程执行，结果经通道送回 UI 线程弹通知
+                let path_display = path.display().to_string();
+                let (tx, rx) = smol::channel::bounded::<Result<(), String>>(1);
+                std::thread::spawn(move || {
+                    let result = match fmt {
+                        crate::store::MessageExportFormat::Json => {
+                            crate::store::export_messages_to(&path, &records)
+                        }
+                        crate::store::MessageExportFormat::Csv => {
+                            crate::store::export_messages_csv_to(&path, &records)
+                        }
+                    };
+                    let _ = tx.send_blocking(result);
+                });
+                let weak = cx.weak_entity();
+                cx.spawn_in(window, async move |_app, cx| {
+                    let result = rx.recv().await.ok();
+                    weak.update_in(cx, |_app, window, cx| match result {
+                        Some(Ok(())) => window.push_notification(
+                            Notification::success(i18n::tf(
+                                "io.msg_exported",
+                                &[("n", &count), ("path", &path_display)],
+                            )),
+                            cx,
+                        ),
+                        Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                        None => {}
+                    })
+                    .ok();
+                })
+                .detach();
             },
             window,
             cx,

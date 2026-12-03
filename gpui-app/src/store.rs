@@ -363,11 +363,19 @@ struct ExportedMessage {
     direction: &'static str,
     qos: u8,
     retain: bool,
+    /// 超过 [`crate::model::MAX_PAYLOAD_RETAIN`] 被截断时为 true：
+    /// 此时的 payload 不是完整消息，消费方必须知晓
+    payload_truncated: bool,
     topic: String,
     payload: String,
+    /// 非文本负载的原始字节（base64）。payload 文本化时非法字节已被替换为
+    /// U+FFFD，只有这份才是线上真实报文
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_raw_base64: Option<String>,
 }
 
 fn export_row(record: &crate::model::MqttRecord) -> ExportedMessage {
+    use base64::Engine as _;
     ExportedMessage {
         time: export_time(record.timestamp),
         timestamp_ms: record.timestamp,
@@ -377,8 +385,13 @@ fn export_row(record: &crate::model::MqttRecord) -> ExportedMessage {
         },
         qos: record.qos,
         retain: record.retain,
+        payload_truncated: record.payload_truncated,
         topic: record.topic.to_string(),
         payload: record.payload.to_string(),
+        payload_raw_base64: record
+            .raw_bytes
+            .as_ref()
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
     }
 }
 
@@ -395,30 +408,47 @@ pub fn export_messages_to(path: &Path, records: &[crate::model::MqttRecord]) -> 
     })
 }
 
-/// RFC 4180 字段转义：含逗号/引号/换行时加引号并把内部引号翻倍。
+/// RFC 4180 字段转义 + 电子表格公式中和：
+/// - 含逗号/引号/换行时加引号并把内部引号翻倍；
+/// - 以 `=`/`+`/`-`/`@`/Tab/CR 开头的不可信文本会被 Excel 当公式执行
+///   （OWASP CSV Injection），前置单引号使其按纯文本显示。
 fn csv_field(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
+    let formula_lead = matches!(
+        s.as_bytes().first(),
+        Some(b'=') | Some(b'+') | Some(b'-') | Some(b'@') | Some(b'\t') | Some(b'\r')
+    );
+    let quoted = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
+    let mut out = String::new();
+    if formula_lead {
+        out.push('\'');
     }
+    if quoted {
+        out.push('"');
+        out.push_str(&s.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(s);
+    }
+    out
 }
 
 /// 导出消息为 CSV（UTF-8 带 BOM，Excel 直接打开中文不乱码）。
-/// 负载按文本写入（非文本负载入库时已是 lossy 文本），内嵌换行由引号包裹。
+/// 负载按文本写入（非文本负载入库时已是 lossy 文本），内嵌换行由引号包裹；
+/// truncated 列标记负载被截断（超过 128KiB 保留上限）的记录。
 pub fn export_messages_csv_to(
     path: &Path,
     records: &[crate::model::MqttRecord],
 ) -> Result<(), String> {
-    let mut out = String::from("\u{feff}time,direction,qos,retain,topic,payload\n");
+    let mut out = String::from("\u{feff}time,direction,qos,retain,truncated,topic,payload\n");
     for r in records {
         let row = export_row(r);
         out.push_str(&format!(
-            "{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{}\n",
             csv_field(&row.time),
             csv_field(row.direction),
             row.qos,
             row.retain,
+            row.payload_truncated,
             csv_field(&row.topic),
             csv_field(&row.payload),
         ));
@@ -525,10 +555,10 @@ mod tests {
     #[test]
     fn export_messages_json_rows() {
         let path = temp_path("messages.json");
-        let records = [
-            sample_record("a/b", "hello"),
-            sample_record("c/d", "{\"x\":1}"),
-        ];
+        let mut binary = sample_record("bin/1", "ok\u{fffd}");
+        binary.payload_truncated = true;
+        binary.raw_bytes = Some(std::sync::Arc::from(vec![0xde, 0xad, 0xbe, 0xef]));
+        let records = [sample_record("a/b", "hello"), binary];
         export_messages_to(&path, &records).expect("JSON 导出应成功");
         let text = std::fs::read_to_string(&path).expect("读回导出文件");
         assert!(!text.starts_with('\u{feff}'), "JSON 不应带 BOM");
@@ -539,6 +569,12 @@ mod tests {
         assert_eq!(rows[0]["payload"], "hello");
         assert_eq!(rows[0]["qos"], 1);
         assert_eq!(rows[0]["timestamp_ms"], 1_700_000_000_000i64);
+        // 文本负载：无截断标记、无原始字节字段
+        assert_eq!(rows[0]["payload_truncated"], false);
+        assert!(rows[0].get("payload_raw_base64").is_none());
+        // 非文本负载：保留截断标记与 base64 原始字节
+        assert_eq!(rows[1]["payload_truncated"], true);
+        assert_eq!(rows[1]["payload_raw_base64"], "3q2+7w==");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -548,6 +584,9 @@ mod tests {
         let records = [
             sample_record("t,1", "plain"),
             sample_record("t\"2", "line1\nline2"),
+            // 公式注入样本：broker 下发的不可信文本不能被 Excel 当公式执行
+            sample_record("=cmd", "=1+1"),
+            sample_record("+sum", "@echo"),
         ];
         export_messages_csv_to(&path, &records).expect("CSV 导出应成功");
         let text = std::fs::read_to_string(&path).expect("读回导出文件");
@@ -555,11 +594,16 @@ mod tests {
             text.starts_with('\u{feff}'),
             "CSV 应带 BOM（Excel 中文兼容）"
         );
-        assert!(text.contains("time,direction,qos,retain,topic,payload\n"));
+        assert!(text.contains("time,direction,qos,retain,truncated,topic,payload\n"));
         // 逗号主题加引号、内部引号翻倍、内嵌换行保留在引号字段里
         assert!(text.contains("\"t,1\""), "含逗号主题应加引号: {text}");
         assert!(text.contains("\"t\"\"2\""), "引号应翻倍: {text}");
         assert!(text.contains("\"line1\nline2\""), "内嵌换行应包裹: {text}");
+        // 公式前缀被单引号中和，单元格按文本显示
+        assert!(text.contains("'=cmd"), "公式前缀主题应中和: {text}");
+        assert!(text.contains("'=1+1"), "公式前缀负载应中和: {text}");
+        assert!(text.contains("'+sum"), "加号前缀应中和: {text}");
+        assert!(text.contains("'@echo"), "at 前缀应中和: {text}");
         let _ = std::fs::remove_file(&path);
     }
 

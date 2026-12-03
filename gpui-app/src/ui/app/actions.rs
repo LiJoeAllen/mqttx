@@ -299,6 +299,7 @@ impl MqttXApp {
             let form_ok = form.clone();
             let form_test = form.clone();
             let form_cancel = form.clone();
+            let form_esc = form.clone();
             let app_ok = app.clone();
             let testing = form_test.read(cx).is_testing();
             dialog
@@ -306,9 +307,35 @@ impl MqttXApp {
                 .title(i18n::t("form.title"))
                 // 未保存保护：右上角关闭图标与点击遮罩都会绕过 footer 的取消确认，
                 // 对 20+ 字段的表单误触代价太高，直接移除这两条关闭路径
-                // （Esc 在表单有更改时由表单自身拦截，见 ConnectionForm::render）
                 .close_button(false)
                 .overlay_closable(false)
+                // 对话框级取消（Esc 的 Cancel 动作）与 footer「取消」同一套检查：
+                // 焦点在 footer 按钮上时按键事件不经过表单正文的 key-down 拦截器，
+                // 必须在这里兜住，否则已修改的表单会被直接丢弃
+                .on_cancel(move |_, window, cx| {
+                    if !form_esc.read(cx).is_dirty(cx) {
+                        return true; // 无更改，正常关闭
+                    }
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        alert
+                            .title(i18n::t("form.unsaved_title"))
+                            .description(i18n::t("form.unsaved_body"))
+                            .button_props(
+                                DialogButtonProps::default()
+                                    .ok_text(i18n::t("form.discard"))
+                                    .ok_variant(ButtonVariant::Danger)
+                                    .show_cancel(true),
+                            )
+                            .on_ok(move |_, window, cx| {
+                                // close_dialog 恒作用于最顶层活动对话框（同步置
+                                // closing），连调两次：先关确认框，再关下面的表单
+                                window.close_dialog(cx);
+                                window.close_dialog(cx);
+                                true
+                            })
+                    });
+                    false // 有更改：本次不关闭，等用户确认
+                })
                 .child(form.clone())
                 .footer(
                     h_flex()
