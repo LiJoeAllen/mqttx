@@ -485,13 +485,13 @@ impl Render for PresetsDialog {
                             .child(
                                 Switch::new("preset-retain")
                                     .checked(retain)
-                                    .accessibility_label("Retain")
+                                    .accessibility_label(i18n::t("common.retain"))
                                     .on_change(cx.listener(|this, v, _, cx| {
                                         this.retain = *v;
                                         cx.notify();
                                     })),
                             )
-                            .child(div().text_xs().child("Retain")),
+                            .child(div().text_xs().child(i18n::t("common.retain"))),
                     )
                     .child(
                         div().flex_1().min_w(px(0.)).child(field(

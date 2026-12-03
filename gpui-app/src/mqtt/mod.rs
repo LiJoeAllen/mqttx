@@ -104,6 +104,84 @@ fn now_ms() -> i64 {
     chrono::Local::now().timestamp_millis()
 }
 
+/// 把引擎/底层错误串归类为「可操作提示」的 i18n key（`err.*`）。
+///
+/// UI 展示与失败 toast 用归类文案引导用户排查；原始错误串仍完整保留在
+/// 日志面板与 tooltip 里供定位问题。未命中返回 `None`，调用方回退原文。
+///
+/// 匹配对象包括三类原始串：
+/// - rumqttc `ConnectionError` 的 Display（"I/O: …"、"TLS: …"、"Connection
+///   timeout"、"Connection refused, return code: `Xxx`" 等）；
+/// - 底层 io::Error 文本（Windows/Unix 的 os error 数字与系统描述）；
+/// - CONNACK 拒绝码的 Debug 串（`BadUserNamePassword` 等，见 v4/v5 事件循环）。
+pub fn error_hint(raw: &str) -> Option<&'static str> {
+    let s = raw.to_lowercase();
+    let has = |needle: &str| s.contains(needle);
+    // 顺序即优先级：CONNACK 拒绝码串同样含 "refused"（ConnectionRefused
+    // 的 Display 前缀），必须先按更具体的鉴权/限流类归因
+    if has("badusernamepassword")
+        || has("notauthorized")
+        || has("badauthenticationmethod")
+        || has("auth processing")
+        || has("banned")
+    {
+        return Some("err.auth");
+    }
+    if has("badclientid") || has("clientidentifiernotvalid") {
+        return Some("err.client_id");
+    }
+    if has("serverbusy") || has("connectionrateexceeded") {
+        return Some("err.busy");
+    }
+    if has("serviceunavailable")
+        || has("serverunavailable")
+        || has("useanotherserver")
+        || has("servermoved")
+    {
+        return Some("err.unavailable");
+    }
+    if has("packettoomlarge") {
+        return Some("err.packet_too_large");
+    }
+    if has("refusedprotocolversion")
+        || has("unsupportedprotocolversion")
+        || has("malformedpacket")
+        || has("protocolerror")
+        || has("payloadformatinvalid")
+        || has("notconnack")
+        || has("expected connack")
+        || has("brokertransportmismatch")
+    {
+        return Some("err.protocol");
+    }
+    // TLS：rumqttc 前缀、rustls/ring 串与本工程 tls.rs 的 init 失败文案
+    if has("tls") || has("ssl") || has("certificate") || has("handshake") {
+        return Some("err.tls");
+    }
+    // DNS 解析失败（Unix getaddrinfo 与 Windows WSAHOST_NOT_FOUND）
+    if has("no such host")
+        || has("getaddrinfo")
+        || has("name or service not known")
+        || has("nodename nor servname")
+        || has("temporary failure in name resolution")
+        || has("failed to lookup")
+        || has("os error 11001")
+        || has("os error 11003")
+    {
+        return Some("err.dns");
+    }
+    if has("refused") || has("os error 111") || has("os error 10061") {
+        return Some("err.refused");
+    }
+    if has("timed out") || has("timeout") || has("os error 10060") {
+        return Some("err.timeout");
+    }
+    if has("unreachable") || has("os error 10051") || has("os error 10065") || has("os error 113") {
+        return Some("err.unreachable");
+    }
+    None
+}
+
 impl MqttEngine {
     pub fn new(tx: EventSender) -> Arc<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -716,4 +794,64 @@ fn reconnect_delay(attempt: u32) -> Duration {
     let secs = (1u64 << exp).min(30);
     let jitter_ms = (uuid::Uuid::new_v4().as_u128() % 500) as u64;
     Duration::from_millis(secs * 1000 + jitter_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_hint;
+
+    #[test]
+    fn connack_codes_classify_before_generic_refused() {
+        // v5 ConnectionRefused 的 Display 带 "refused" 前缀，必须先命中更具体的类
+        assert_eq!(
+            error_hint("Connection refused, return code: `BadUserNamePassword`"),
+            Some("err.auth")
+        );
+        assert_eq!(
+            error_hint("Connection refused, return code: `ClientIdentifierNotValid`"),
+            Some("err.client_id")
+        );
+        assert_eq!(
+            error_hint("Connection refused, return code: `ServerBusy`"),
+            Some("err.busy")
+        );
+        assert_eq!(
+            error_hint("Connection refused, return code: `ServerUnavailable`"),
+            Some("err.unavailable")
+        );
+        // v4 CONNACK 事件循环直接上报 Debug 串
+        assert_eq!(error_hint("NotAuthorized"), Some("err.auth"));
+    }
+
+    #[test]
+    fn io_errors_classify_per_platform() {
+        assert_eq!(
+            error_hint("I/O: Connection refused (os error 111)"),
+            Some("err.refused")
+        );
+        assert_eq!(
+            error_hint("I/O: No such host is known. (os error 11001)"),
+            Some("err.dns")
+        );
+        assert_eq!(
+            error_hint("I/O:Os { code: 10061, kind: ConnectionRefused }"),
+            Some("err.refused")
+        );
+        assert_eq!(error_hint("Connection timeout"), Some("err.timeout"));
+        assert_eq!(
+            error_hint("I/O: network unreachable (os error 101)"),
+            Some("err.unreachable")
+        );
+    }
+
+    #[test]
+    fn tls_and_protocol_and_unknown() {
+        assert_eq!(error_hint("TLS: invalid peer certificate"), Some("err.tls"));
+        assert_eq!(
+            error_hint("Expected ConnAck packet, received: PingResp"),
+            Some("err.protocol")
+        );
+        // 无法归类时回退 None，UI 显示原文
+        assert_eq!(error_hint("some totally novel failure"), None);
+    }
 }

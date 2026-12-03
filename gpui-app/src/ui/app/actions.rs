@@ -1,6 +1,7 @@
 //! 用户动作：连接/订阅/预设/变量/设置等状态写操作，与连接表单的打开。
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::{h_flex, notification::Notification};
 use gpui_kit::{App, Context, Window, div, px};
 
@@ -115,13 +116,32 @@ impl MqttXApp {
         cx.notify();
     }
 
-    /// 把当前打开的标签页写入 ui-state.json，重启后恢复工作区。
-    fn persist_ui_state(&self) {
+    /// 把当前打开的标签页与窗口帧写入 ui-state.json，重启后恢复工作区。
+    /// 供标签页切换与窗口帧防抖泵（mod.rs）调用。
+    pub(super) fn persist_ui_state(&self) {
         self.storage.save_ui_state(&UiState {
             open_tabs: self.open_tabs.clone(),
             active_tab: self.active_tab.clone(),
             sidebar_collapsed: self.sidebar_collapsed,
+            window: self.last_window_frame,
         });
+    }
+
+    /// 一键创建并连接公共 broker（broker.emqx.io）：
+    /// 新用户零配置即可体验完整的连接-订阅-收发链路。
+    pub fn quick_start_public(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cfg = ConnectionConfig::with_public(
+            i18n::t("quick.public_name"),
+            "broker.emqx.io",
+            1883,
+            crate::model::TransportKind::Tcp,
+        );
+        self.save_connection(cfg.clone());
+        self.open_tab(&cfg.id, window, cx);
+        // 遗嘱 {{变量}} 按当前全局变量求值（新连接无遗嘱，保持模板原文逻辑一致）
+        crate::model::render_will_templates(&mut cfg, &self.variables);
+        self.engine.connect(cfg);
+        cx.notify();
     }
 
     /// 收起/展开连接侧栏抽屉（Ctrl+B 或 rail/标题栏按钮），状态随 ui-state 持久化。
@@ -278,11 +298,17 @@ impl MqttXApp {
         window.open_dialog(cx, move |dialog, _, cx| {
             let form_ok = form.clone();
             let form_test = form.clone();
+            let form_cancel = form.clone();
             let app_ok = app.clone();
             let testing = form_test.read(cx).is_testing();
             dialog
                 .w(px(680.))
                 .title(i18n::t("form.title"))
+                // 未保存保护：右上角关闭图标与点击遮罩都会绕过 footer 的取消确认，
+                // 对 20+ 字段的表单误触代价太高，直接移除这两条关闭路径
+                // （Esc 在表单有更改时由表单自身拦截，见 ConnectionForm::render）
+                .close_button(false)
+                .overlay_closable(false)
                 .child(form.clone())
                 .footer(
                     h_flex()
@@ -312,7 +338,32 @@ impl MqttXApp {
                             Button::new("form-cancel")
                                 .label(i18n::t("common.cancel"))
                                 .outline()
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .on_click(move |_, window, cx| {
+                                    // 无更改直接关；有更改先二次确认，避免一键丢失全部输入
+                                    if !form_cancel.read(cx).is_dirty(cx) {
+                                        window.close_dialog(cx);
+                                        return;
+                                    }
+                                    window.open_alert_dialog(cx, move |alert, _, _| {
+                                        alert
+                                            .title(i18n::t("form.unsaved_title"))
+                                            .description(i18n::t("form.unsaved_body"))
+                                            .button_props(
+                                                DialogButtonProps::default()
+                                                    .ok_text(i18n::t("form.discard"))
+                                                    .ok_variant(ButtonVariant::Danger)
+                                                    .show_cancel(true),
+                                            )
+                                            .on_ok(move |_, window, cx| {
+                                                // close_dialog 恒作用于最顶层活动对话框
+                                                // （同步置 closing），连调两次：
+                                                // 先关确认框，再关下面的表单
+                                                window.close_dialog(cx);
+                                                window.close_dialog(cx);
+                                                true
+                                            })
+                                    });
+                                }),
                         )
                         .child(
                             Button::new("form-ok")

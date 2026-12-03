@@ -34,9 +34,22 @@ impl MqttXApp {
                 if !self.connections.iter().any(|c| c.id == connection_id) {
                     return;
                 }
+                // 仅在「进入错误态」时弹 toast：自动重连期间每次退避重试都会发
+                // Error 状态，若每次都弹会刷屏；同一次故障只在首个错误弹一次，
+                // 重连成功后再次故障才会再弹。
+                let prev = self.statuses.get(&connection_id).copied();
                 self.statuses.insert(connection_id.clone(), status);
                 match error {
                     Some(e) => {
+                        if status == ConnectionStatus::Error && prev != Some(status) {
+                            let hint = crate::mqtt::error_hint(&e)
+                                .map(|k| i18n::t(k).to_string())
+                                .unwrap_or_else(|| e.clone());
+                            window.push_notification(
+                                Notification::error(i18n::tf("conn.failed_toast", &[("e", &hint)])),
+                                cx,
+                            );
+                        }
                         self.errors.insert(connection_id.clone(), e);
                     }
                     None => {
@@ -166,6 +179,16 @@ impl MqttXApp {
         }
     }
 
+    /// 侧栏/工作区展示的连接错误文案：可归类时给可操作提示，否则显示原文。
+    pub(super) fn error_display(&self, id: &str) -> Option<String> {
+        self.errors
+            .get(id)
+            .map(|raw| match crate::mqtt::error_hint(raw) {
+                Some(key) => i18n::t(key).to_string(),
+                None => raw.clone(),
+            })
+    }
+
     fn on_connected(&mut self, connection_id: &str) {
         // 连接成功后自动恢复已保存订阅（auto resubscribe），禁用的订阅跳过。
         let Some(config) = self
@@ -213,6 +236,11 @@ impl MqttXApp {
     fn push_message(&mut self, connection_id: Arc<str>, mut record: MqttRecord) {
         // 折叠态预览在此唯一入口计算一次；渲染热路径逐帧直接取用
         record.compute_preview();
+        // 收发统计与消息入缓冲同一入口：累计条数 + 速率滑窗（消息流顶栏展示）
+        self.msg_stats
+            .entry(connection_id.clone())
+            .or_default()
+            .record(record.direction, record.timestamp);
         let cap = self.settings.max_messages;
         self.messages
             .entry(connection_id)

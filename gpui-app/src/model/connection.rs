@@ -204,7 +204,8 @@ impl ConnectionConfig {
         let transport = TransportKind::default();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
-            name: "新建连接".into(),
+            // 随创建时的界面语言生成默认名；此前硬编码中文，英文界面下也是中文
+            name: crate::ui::i18n::t("connection.default_name").into(),
             host: "broker.emqx.io".into(),
             port: transport.default_port(),
             path: "/mqtt".into(),
