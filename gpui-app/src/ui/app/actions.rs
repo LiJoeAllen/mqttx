@@ -129,7 +129,30 @@ impl MqttXApp {
 
     /// 一键创建并连接公共 broker（broker.emqx.io）：
     /// 新用户零配置即可体验完整的连接-订阅-收发链路。
+    /// 欢迎页在关闭标签后会再次露出入口，按 host:port+transport 复用已有
+    /// 连接（不按 name：名称随界面语言变化），避免堆积同名连接。
     pub fn quick_start_public(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .connections
+            .iter()
+            .find(|c| {
+                c.host == "broker.emqx.io"
+                    && c.port == 1883
+                    && c.transport == crate::model::TransportKind::Tcp
+            })
+            .cloned();
+        if let Some(existing) = existing {
+            let id = existing.id.clone();
+            self.open_tab(&id, window, cx);
+            if !self.engine.is_connected(&id) {
+                let mut cfg = existing;
+                // 遗嘱 {{变量}} 按当前全局变量求值（与 toggle_connection 一致）
+                crate::model::render_will_templates(&mut cfg, &self.variables);
+                self.engine.connect(cfg);
+            }
+            cx.notify();
+            return;
+        }
         let mut cfg = ConnectionConfig::with_public(
             i18n::t("quick.public_name"),
             "broker.emqx.io",

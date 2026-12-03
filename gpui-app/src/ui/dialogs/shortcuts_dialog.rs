@@ -36,9 +36,10 @@ pub fn open(_app: Entity<MqttXApp>, window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
     }
-    // 主题色在打开前捕获（Hsla 可复制），构建闭包内不再取 cx
+    // 主题色在打开前捕获（Hsla 可复制），构建闭包内不再取 cx。
+    // 悬停色用 secondary 与按键徽章的 muted 区分，否则行悬停时徽章融入背景
     let key_bg = cx.theme().muted;
-    let hover_bg = cx.theme().muted;
+    let hover_bg = cx.theme().secondary;
     window.open_dialog(cx, move |dialog, _, _| {
         let mut body = v_flex().gap_1().max_h(px(420.)).overflow_y_scrollbar();
         for (keys, desc_key) in ENTRIES {
