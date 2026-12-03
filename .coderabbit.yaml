@@ -1,0 +1,17 @@
+# CodeRabbit 审查配置（https://docs.coderabbit.ai/reference/configuration）
+# 公开仓库免费档即享 Pro 级完整 review；GitHub App 已安装，本文件落到 master 即生效。
+language: zh-CN # PR 摘要与审查评论使用中文
+reviews:
+  profile: chill # 逐行审查强度：宽松档，减少噪音
+  request_changes_workflow: false # 不自动打 Request Changes
+  high_level_summary: true # PR 顶部摘要
+  review_status: true # 评论头部展示审查进度
+  commit_status: true # CI 区展示审查状态
+  path_filters:
+    - "!gpui-app/Cargo.lock" # 依赖锁文件不参与逐行审查
+  auto_review:
+    enabled: true # 所有新 PR 自动完整审查
+    auto_incremental_review: true # PR 增量提交时增量复审
+    drafts: false # 草稿 PR 不审
+chat:
+  auto_reply: true # 支持 @coderabbitai 指令交互
