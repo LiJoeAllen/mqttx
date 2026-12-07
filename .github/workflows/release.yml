@@ -149,7 +149,12 @@ jobs:
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           $v = [version](Get-Item $iscc).VersionInfo.ProductVersion
           if ($v -lt [version]'6.5') { throw "Inno Setup >= 6.5 required, found $v" }
-          & $iscc /DMyAppVersion=${{ needs.meta.outputs.version }} `
+          # meta 输出的 version 是 tag（v1.2.6），而 .iss 的 OutputBaseFilename 自身
+          # 已带前缀 `mqttx-v{...}`。把带 v 的 tag 直接传进去会产出 `mqttx-vv1.2.6-...`，
+          # 与后续 Stage 步骤的约定名对不上，Windows job 直接失败。
+          $tag = '${{ needs.meta.outputs.version }}'
+          $appVer = $tag.TrimStart('v')
+          & $iscc /DMyAppVersion=$appVer `
             /DBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx.exe" `
             /DSetupOutputDir="$env:GITHUB_WORKSPACE\dist-setup" `
             "$env:GITHUB_WORKSPACE\gpui-app\installer\mqttx.iss"
@@ -178,7 +183,15 @@ jobs:
         run: |
           ver="${{ needs.meta.outputs.version }}"
           out="dist-${{ matrix.target }}"
-          cp "dist-setup/mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe" "$out/"
+          expected="dist-setup/mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe"
+          # 断言产物名：编译侧传错版本前缀（如 vv1.2.6）时在这里报清楚，
+          # 而不是让 cp 抛一句没有上下文的 "No such file"。
+          test -f "$expected" || {
+            echo "Setup.exe 命名不符约定: $expected" >&2
+            ls dist-setup >&2
+            exit 1
+          }
+          cp "$expected" "$out/"
           (cd "$out" && sha256sum "mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe" \
             > "mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe.sha256")
 
@@ -292,6 +305,7 @@ jobs:
           VER: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           api="https://gitee.com/api/v5/repos/LiJoeAllen/mqttx/releases"
           tag="$VER"
           rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" | jq -r '.id? // empty')"
@@ -307,9 +321,15 @@ jobs:
             rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" | jq -r '.id? // empty')"
           fi
           if [ -z "$rid" ]; then echo "创建 Gitee Release 失败" >&2; exit 1; fi
-          total="$(ls gitee-assets | wc -l)"
+          # 空目录/下载失败时明确报错，而不是输出一句 "已镜像 0/0" 就成功
+          files=(gitee-assets/*)
+          total=${#files[@]}
+          if [ "$total" -eq 0 ]; then
+            echo "gitee-assets 为空：Windows 资产下载失败或无匹配附件，拒绝继续" >&2
+            exit 1
+          fi
           ok=0
-          for f in gitee-assets/*; do
+          for f in "${files[@]}"; do
             name="$(basename "$f")"
             aid="$(curl -sS "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
               | jq -r --arg n "$name" 'first(.[]? | select(.name==$n) | .id) // empty')"
