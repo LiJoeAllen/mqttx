@@ -51,7 +51,6 @@ const PAYLOAD_FORMATS: [&str; 4] = ["Plaintext", "JSON", "Base64", "Hex"];
 fn retain_handling_labels() -> [&'static str; 3] {
     [i18n::t("sub.rh0"), i18n::t("sub.rh1"), i18n::t("sub.rh2")]
 }
-const MAX_RENDERED_MESSAGES: usize = 300;
 /// 日志渲染上限，与 app.rs 的 MAX_LOGS 保持一致
 const MAX_RENDERED_LOGS: usize = 3000;
 /// 订阅色板预设：色相（度）+ 名称

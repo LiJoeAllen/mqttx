@@ -11,8 +11,7 @@ use gpui_kit::{ClipboardItem, Context, IntoElement, SharedString, div, px};
 use crate::store::MessageExportFormat;
 
 use crate::model::{
-    ConnectionStatus, Direction, LogLevel, MAX_PAYLOAD_RETAIN, MqttRecord, Subscription,
-    render_will_templates,
+    ConnectionStatus, Direction, LogLevel, MAX_PAYLOAD_RETAIN, MqttRecord, render_will_templates,
 };
 use crate::ui::widgets::format_time;
 
@@ -22,6 +21,7 @@ use crate::ui::i18n;
 /// 可见列表渲染上限：默认缓冲 2000，超限时只保留最新 N 条。
 pub(super) const MAX_VISIBLE_MESSAGES: usize = 5000;
 
+mod list;
 mod snapshot;
 
 impl ConnectionView {
@@ -611,107 +611,15 @@ impl ConnectionView {
     }
 
     pub(super) fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter.read(cx).value().to_lowercase();
         let conn = self.conn_id.clone();
         let dir = self.msg_dir;
-        let sub_filter = self.sub_filter.clone();
-        // 引用过滤 + 计数命中总数，仅克隆前 MAX_RENDERED_MESSAGES 条，避免全量拷贝
-        let (records, subs, matched_total, total): (
-            Vec<MqttRecord>,
-            Vec<Subscription>,
-            usize,
-            usize,
-        ) = self
+        let total = self
             .with_app(cx, |app| {
-                let subs: Vec<Subscription> = app
-                    .subscriptions
-                    .iter()
-                    .filter(|s| s.connection_id == conn)
-                    .cloned()
-                    .collect();
-                let mut matched = 0usize;
-                let mut records: Vec<MqttRecord> = Vec::new();
-                let total = app.messages.get(conn.as_str()).map_or(0, |m| m.len());
-                if let Some(m) = app.messages.get(conn.as_str()) {
-                    // 无任何过滤时命中数恒等于总数：直接取末尾 N 条，
-                    // 免去高频消息流下每帧全量扫描环形缓冲
-                    let unfiltered =
-                        query.is_empty() && sub_filter.is_none() && matches!(dir, DirFilter::All);
-                    if unfiltered {
-                        matched = m.len();
-                        records.extend(m.iter().rev().take(MAX_RENDERED_MESSAGES).cloned());
-                    } else {
-                        for r in m.iter().rev() {
-                            // 方向 / 搜索 / 订阅过滤叠加，过滤后再截断保证最新消息优先
-                            let dir_ok = match dir {
-                                DirFilter::All => true,
-                                DirFilter::Received => r.direction == Direction::Received,
-                                DirFilter::Published => r.direction == Direction::Published,
-                            };
-                            let query_ok = query.is_empty()
-                                || contains_ignore_case(&r.topic, &query)
-                                || contains_ignore_case(&r.payload, &query);
-                            let sub_ok = sub_filter
-                                .as_deref()
-                                .is_none_or(|f| topic_matches(f, &r.topic));
-                            if dir_ok && query_ok && sub_ok {
-                                matched += 1;
-                                if records.len() < MAX_RENDERED_MESSAGES {
-                                    records.push(r.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                (records, subs, matched, total)
+                app.messages.get(conn.as_str()).map_or(0, |m| m.len())
             })
-            .unwrap_or_default();
-
-        let mut body = v_flex().flex_1().overflow_y_scrollbar();
-        if records.is_empty() {
-            let filtering = !query.is_empty() || sub_filter.is_some() || dir != DirFilter::All;
-            body = body.child(
-                v_flex()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .p_4()
-                    .child(
-                        div()
-                            .size(px(56.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(cx.theme().muted)
-                            .child(
-                                gpui_kit::component::Icon::new(IconName::MailOpen)
-                                    .size_6()
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if filtering {
-                                i18n::t("msg.no_match")
-                            } else {
-                                i18n::t("msg.empty")
-                            }),
-                    ),
-            );
-        } else {
-            // 最新消息在最上方（与 MQTTX 一致，避免长列表需要手动滚底）
-            let show_millis = self
-                .with_app(cx, |app| app.settings.show_millis)
-                .unwrap_or(true);
-            for r in &records {
-                let color = pick_subscription_color(&subs, &r.topic);
-                body = body.child(self.render_message_row(r, color, show_millis, cx));
-            }
-        }
+            .unwrap_or(0);
+        let matched_total = self.visible.borrow().len();
+        let body = list::render_list(self, cx);
 
         // 收发统计（累计条数 + 最近 5 秒速率）；尚无消息时整段隐藏
         let stats_line = self
@@ -887,7 +795,7 @@ impl ConnectionView {
                                 .child(line),
                         )
                     })
-                    .when(matched_total > records.len(), |h| {
+                    .when(matched_total >= MAX_VISIBLE_MESSAGES, |h| {
                         h.child(
                             div()
                                 .text_xs()
@@ -895,7 +803,7 @@ impl ConnectionView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(i18n::tf(
                                     "msg.latest_only",
-                                    &[("n", &MAX_RENDERED_MESSAGES)],
+                                    &[("n", &MAX_VISIBLE_MESSAGES)],
                                 )),
                         )
                     })
