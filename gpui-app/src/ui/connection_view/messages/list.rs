@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use gpui_kit::SharedString;
+use gpui_kit::StyleRefinement;
 use gpui_kit::WeakEntity;
 use gpui_kit::component::message_scroller::MessageScroller;
 
@@ -105,6 +106,9 @@ pub(super) fn render_list(
     )
     .jump_button(true)
     .with_jump_button_label(i18n::t("msg.back_to_latest"))
+    // 覆盖 MessageScroller 聊天流默认的行内边距（px_3 + pb_8），
+    // 让行距回到固定的 28px，并与列头的 px_2 对齐
+    .with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))
     .scrollbar(true);
 
     v_flex()
@@ -127,12 +131,14 @@ fn render_header(cx: &Context<ConnectionView>) -> impl IntoElement {
         .border_color(cx.theme().border)
         .text_xs()
         .text_color(muted)
-        .child(column_time().child("时间"))
+        // 与行首的 3px 订阅色条占位对齐
+        .child(div().w(px(3.)).flex_none())
+        .child(column_time().child(i18n::t("msg.col_time")))
         .child(column_dir().child("↕"))
-        .child(column_topic().child("主题"))
-        .child(column_qos().child("Q"))
-        .child(column_size().child("大小"))
-        .child(column_preview().child("负载"))
+        .child(column_topic().child(i18n::t("msg.col_topic")))
+        .child(column_qos().child(i18n::t("msg.col_qos")))
+        .child(column_size().child(i18n::t("msg.col_size")))
+        .child(column_preview().child(i18n::t("msg.col_payload")))
 }
 
 /// 单行消息：时间/方向/主题/QoS/大小/负载预览，点击选中并打开详情。
@@ -161,7 +167,11 @@ pub(super) fn render_row(
 
     let label = format!(
         "{} {} {} Q{}",
-        if received { "接收" } else { "发布" },
+        if received {
+            i18n::t("dir.received")
+        } else {
+            i18n::t("dir.published")
+        },
         record.topic,
         format_time(record.timestamp, show_millis),
         record.qos
@@ -238,6 +248,8 @@ pub(super) fn render_row(
                     muted
                 })
                 .font_family(mono.clone())
+                // 与列头的右对齐保持一致，数字按个位对齐便于扫读
+                .text_right()
                 .child(if record.payload_truncated {
                     format!("{}+ B", size_bytes)
                 } else {
@@ -258,9 +270,15 @@ pub(super) fn render_row(
         .accessibility_id(label.clone())
         .aria_label(label)
         .role(gpui_kit::Role::Button)
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| this.select_message(seq, cx));
+                view.update(cx, |this, cx| {
+                    this.select_message(seq, cx);
+                    // 焦点交给详情面板：Esc 在面板内直接关闭，不依赖鼠标
+                    if this.detail_record.is_some() {
+                        window.focus(&this.detail_focus, cx);
+                    }
+                });
             }
         })
 }

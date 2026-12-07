@@ -96,7 +96,8 @@ impl ConnectionView {
         let enabled = sub.enabled;
         let topic = sub.topic.clone();
         // 停用的订阅不再参与消息过滤，指向它的过滤一并清掉
-        if !enabled && self.sub_filter.as_deref() == Some(topic.as_str()) {
+        let filter_cleared = !enabled && self.sub_filter.as_deref() == Some(topic.as_str());
+        if filter_cleared {
             self.sub_filter = None;
         }
         let conn = self.conn_id.clone();
@@ -108,6 +109,9 @@ impl ConnectionView {
             } else {
                 self.engine.unsubscribe(conn, topic);
             }
+        }
+        if filter_cleared {
+            self.on_filter_changed(cx);
         }
     }
 
@@ -225,6 +229,7 @@ impl ConnectionView {
         {
             if self.sub_filter.as_deref() == Some(old_topic.as_str()) {
                 self.sub_filter = None;
+                self.on_filter_changed(cx);
             }
             if let Some(app_entity) = self.app.upgrade() {
                 app_entity.update(cx, |app, cx| {
@@ -704,8 +709,9 @@ impl ConnectionView {
                 .tooltip(i18n::t("sub.unsubscribe"))
                 .accessibility_label(i18n::t("sub.unsubscribe"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    // 若删除的是当前过滤主题，一并清掉消息过滤
-                    if this.sub_filter.as_deref() == Some(del_topic.as_str()) {
+                    // 若删除的是当前过滤主题，一并清掉消息过滤并重建列表
+                    let filter_cleared = this.sub_filter.as_deref() == Some(del_topic.as_str());
+                    if filter_cleared {
                         this.sub_filter = None;
                     }
                     if let Some(app) = this.app.upgrade() {
@@ -718,7 +724,11 @@ impl ConnectionView {
                     if this.editing.as_deref() == Some(del_topic.as_str()) {
                         this.editing = None;
                     }
-                    cx.notify();
+                    if filter_cleared {
+                        this.on_filter_changed(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }));
 
             // 点击区（非按钮）：切换按该主题过滤消息流；禁用的订阅不参与
@@ -736,7 +746,8 @@ impl ConnectionView {
                                 } else {
                                     Some(filter_topic.clone())
                                 };
-                            cx.notify();
+                            // 订阅过滤变化：取消暂停并按新条件重建列表
+                            this.on_filter_changed(cx);
                         }))
                 })
                 .child(

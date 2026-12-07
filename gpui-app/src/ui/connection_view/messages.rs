@@ -22,6 +22,12 @@ use crate::ui::i18n;
 /// 可见列表渲染上限：默认缓冲 2000，超限时只保留最新 N 条。
 pub(super) const MAX_VISIBLE_MESSAGES: usize = 5000;
 
+/// 重建守卫：过滤键未变时跳过全量重建（输入/渲染热路径），
+/// 但恢复跟随、清空等底层数据已变化的场景必须强制重建。
+fn should_rebuild(force: bool, current: Option<&VisibleKey>, next: &VisibleKey) -> bool {
+    force || current != Some(next)
+}
+
 mod detail;
 mod list;
 mod snapshot;
@@ -29,16 +35,17 @@ mod snapshot;
 impl ConnectionView {
     // ── 可见列表 / 跟随 / 选中 ────────────────────────────────────────────────
 
-    /// 全量重建可见列表：仅在过滤变化、暂停恢复、初始打开时调用。
+    /// 全量重建可见列表：仅在过滤变化、暂停恢复、清空、初始打开时调用。
     /// 增量接收走 [`Self::on_message`]，避免高频流下每条消息全量扫描。
-    pub(super) fn rebuild_visible(&mut self, cx: &mut Context<Self>) {
+    /// `force` 用于过滤键未变但底层消息已变化的场景（恢复跟随 / 清空）。
+    pub(super) fn rebuild_visible(&mut self, force: bool, cx: &mut Context<Self>) {
         let query = self.filter.read(cx).value().to_lowercase();
         let key = VisibleKey {
             query: query.clone(),
             dir: self.msg_dir,
             sub_filter: self.sub_filter.clone(),
         };
-        if self.visible_key.as_ref() == Some(&key) {
+        if !should_rebuild(force, self.visible_key.as_ref(), &key) {
             return;
         }
         self.visible_key = Some(key);
@@ -142,7 +149,8 @@ impl ConnectionView {
         if on {
             self.paused = false;
             self.paused_incoming = 0;
-            self.rebuild_visible(cx);
+            // 强制重建：冻结期间到达的消息只进了环形缓冲，没有追加进可见列表
+            self.rebuild_visible(true, cx);
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         } else {
             self.paused = true;
@@ -154,7 +162,8 @@ impl ConnectionView {
     pub(super) fn on_filter_changed(&mut self, cx: &mut Context<Self>) {
         self.paused = false;
         self.paused_incoming = 0;
-        self.rebuild_visible(cx);
+        // 过滤键变化时 rebuild 自身会重建；键未变时保留增量列表即可
+        self.rebuild_visible(false, cx);
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         cx.notify();
     }
@@ -285,7 +294,7 @@ impl ConnectionView {
         // 初始重建：页签创建发生在 MqttXApp update 内，不能在 new 里读 App，
         // 这里补一次（visible_key 为 None 即尚未构建过）。
         if self.visible_key.is_none() {
-            self.rebuild_visible(cx);
+            self.rebuild_visible(false, cx);
             let len = self.visible.borrow().len();
             self.scroller.update(cx, |s, cx| s.reset(len, cx));
         }
@@ -354,7 +363,8 @@ impl ConnectionView {
             .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
                 if let Some(&i) = ixs.first() {
                     this.msg_dir = DirFilter::from_index(i);
-                    cx.notify();
+                    // 方向过滤变化：取消暂停并按新条件重建列表
+                    this.on_filter_changed(cx);
                 }
             }));
 
@@ -392,7 +402,7 @@ impl ConnectionView {
                     .accessibility_label(i18n::t("msg.clear_sub_filter"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sub_filter = None;
-                        cx.notify();
+                        this.on_filter_changed(cx);
                     })),
                 )
         });
@@ -425,7 +435,8 @@ impl ConnectionView {
                                     if ev.keystroke.key == "escape" {
                                         cx.stop_propagation();
                                         this.filter.update(cx, |s, cx| s.set_value("", window, cx));
-                                        cx.notify();
+                                        // set_value 不发 Change 事件，必须显式重建
+                                        this.on_filter_changed(cx);
                                     }
                                 },
                             ))
@@ -441,7 +452,7 @@ impl ConnectionView {
                             .text_xs()
                             .px_1p5()
                             .text_color(cx.theme().muted_foreground)
-                            // 计数显示过滤命中总数，不受渲染截断影响
+                            // 计数显示当前可见条数（受 MAX_VISIBLE_MESSAGES 截断）
                             .child(i18n::tf("msg.count", &[("n", &matched_total)])),
                     )
                     .when(self.paused, |h| {
@@ -480,7 +491,7 @@ impl ConnectionView {
                     })
                     .child({
                         // 导出当前过滤后的消息：JSON 结构化留存 / CSV 表格分析。
-                        // 导出走全量过滤命中，不受 300 条渲染上限约束
+                        // 导出走全量过滤命中，不受可见列表上限约束
                         let view_weak = cx.weak_entity();
                         let export_disabled = total == 0;
                         Button::new(SharedString::from(format!("msg-export-{}", self.conn_id)))
@@ -732,5 +743,40 @@ impl ConnectionView {
                     ),
             )
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(query: &str, dir: DirFilter) -> VisibleKey {
+        VisibleKey {
+            query: query.to_string(),
+            dir,
+            sub_filter: None,
+        }
+    }
+
+    #[test]
+    fn rebuild_guard_skips_same_key_but_force_always_rebuilds() {
+        let k = key("locker", DirFilter::All);
+        assert!(
+            !should_rebuild(false, Some(&k), &k),
+            "过滤键未变时不应全量重建"
+        );
+        assert!(
+            should_rebuild(true, Some(&k), &k),
+            "恢复跟随/清空必须绕过过滤键守卫"
+        );
+        assert!(should_rebuild(false, None, &k), "首次打开必须重建");
+        assert!(
+            should_rebuild(false, Some(&k), &key("locker", DirFilter::Received)),
+            "方向过滤变化必须重建"
+        );
+        assert!(
+            should_rebuild(false, Some(&k), &key("other", DirFilter::All)),
+            "搜索词变化必须重建"
+        );
     }
 }

@@ -217,6 +217,8 @@ pub struct ConnectionView {
     scroller: Entity<MessageScrollerState>,
     /// 消息列表 + 详情的分栏状态（会话内保留拖拽宽度）
     split_state: Entity<ResizableState>,
+    /// 右侧详情面板的焦点句柄：点行后把焦点交给详情，Esc 在面板内关闭
+    detail_focus: gpui_kit::FocusHandle,
     /// 搜索框输入订阅（变化即取消暂停并重建可见列表）
     _filter_sub: InputSubscription,
 
@@ -275,6 +277,7 @@ impl ConnectionView {
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("pub.preset_name_hint")));
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let split_state = cx.new(|_| ResizableState::default());
+        let detail_focus = cx.focus_handle();
 
         let this = Self {
             conn_id,
@@ -316,6 +319,7 @@ impl ConnectionView {
             visible_key: None,
             scroller,
             split_state,
+            detail_focus,
             _filter_sub,
             preset_name,
             show_vars: true,
@@ -340,11 +344,6 @@ impl ConnectionView {
 
     fn is_v5(&self, cx: &App) -> bool {
         self.config(cx).map(|c| c.protocol.is_v5()).unwrap_or(true)
-    }
-
-    /// 消息面板是否处于「未跟随」（硬冻结）。语义见 messages.rs 的跟随说明。
-    pub fn is_paused(&self) -> bool {
-        self.paused
     }
 
     /// 当前是否处于日志面板（引擎日志事件据此决定是否刷新本视图）。

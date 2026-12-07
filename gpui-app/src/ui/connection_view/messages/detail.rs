@@ -277,6 +277,15 @@ pub(super) fn render_detail(
     }
 
     v_flex()
+        .track_focus(&view.detail_focus)
+        .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+            // Esc 关闭详情（焦点由点行动作交给本面板）
+            if ev.keystroke.key == "escape" {
+                cx.stop_propagation();
+                this.clear_selection();
+                cx.notify();
+            }
+        }))
         .h_full()
         .min_w(px(0.))
         .bg(cx.theme().background)
