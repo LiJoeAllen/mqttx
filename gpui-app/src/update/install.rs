@@ -19,8 +19,12 @@ fn stage_dir() -> Result<PathBuf, String> {
 
 /// 下载并校验到暂存区，返回待安装的更新。
 ///
-/// 附件为 7z 压缩包：下载 → 校验 → 解压出二进制暂存（压缩包随即删除）。
-/// 回退路径（裸二进制附件）直接校验暂存。
+/// 按 `info.kind` 分派三类附件的暂存路径：
+/// - 7z 压缩包：下载 → 校验 → 解压出二进制暂存（压缩包随即删除，暂存物记 `RawBinary`）；
+/// - Windows Setup 安装包：下载 → 校验 → 原样改名暂存（不解压、不做 7z 条目校验，
+///   暂存物记 `Installer`，运行由安装路径负责）；
+/// - 裸二进制：下载 → 校验 → 原样改名暂存（旧发布方式的回退路径，记 `RawBinary`）。
+///
 /// `on_progress(downloaded, total)` 在阻塞线程上回调，total 为 0 表示未知。
 pub fn download_and_stage(
     info: &UpdateInfo,
@@ -28,12 +32,7 @@ pub fn download_and_stage(
 ) -> Result<StagedUpdate, String> {
     let dir = stage_dir()?;
     let binary_name = binary_name_for(&info.version);
-    let is_7z = info.asset_name.ends_with(".7z");
-    let final_name = if is_7z {
-        asset_name_for(&info.version)
-    } else {
-        binary_name.clone()
-    };
+    let final_name = stage_final_name(info);
     // tmp 名加入毫秒时间戳：同 pid 并发下载不共用文件
     let tmp = dir.join(format!(
         "{}.{}.{}.tmp",
@@ -84,36 +83,41 @@ pub fn download_and_stage(
     }
 
     // 清掉其他版本的残留暂存文件，避免堆积与误装旧版
-    let staged_path = if is_7z {
-        // 安全前置校验：sevenz-rust 0.6.1 的 decompress_file 直接把 entry.name()
-        // 拼到目标目录（de_funcs.rs: dest.join(entry.name())），不校验 ".."、
-        // 绝对路径与盘符，还会为条目创建父目录，恶意归档足以越界写文件。
-        // 打包端约定归档内只有 binary_name 一个条目，因此这里要求完全一致。
-        if let Err(e) = verify_archive_entries(&tmp, &binary_name) {
+    let (staged_path, staged_kind) = match info.kind {
+        AssetKind::SevenZ => {
+            // 安全前置校验：sevenz-rust 0.6.1 的 decompress_file 直接把 entry.name()
+            // 拼到目标目录（de_funcs.rs: dest.join(entry.name())），不校验 ".."、
+            // 绝对路径与盘符，还会为条目创建父目录，恶意归档足以越界写文件。
+            // 打包端约定归档内只有 binary_name 一个条目，因此这里要求完全一致。
+            if let Err(e) = verify_archive_entries(&tmp, &binary_name) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            // 解压到暂存目录，取出二进制后删掉压缩包
+            if let Err(e) = sevenz_rust::decompress_file(&tmp, &dir) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(crate::ui::i18n::tf("update.err_decompress", &[("e", &e)]));
+            }
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            let extracted = dir.join(&binary_name);
+            if !extracted.exists() {
+                return Err(crate::ui::i18n::tf(
+                    "update.err_missing_binary",
+                    &[("name", &binary_name)],
+                ));
+            }
+            // 确认解压产物后再清理其他版本，最后返回二进制路径
+            remove_other_staged(&dir, &extracted);
+            (extracted, AssetKind::RawBinary)
         }
-        // 解压到暂存目录，取出二进制后删掉压缩包
-        if let Err(e) = sevenz_rust::decompress_file(&tmp, &dir) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(crate::ui::i18n::tf("update.err_decompress", &[("e", &e)]));
+        // Setup 安装包与裸二进制同为「校验后原样改名暂存」：安装包不解压、
+        // 不做 7z 条目校验，暂存名即 `-setup.exe` 附件名（仅 Windows 会下载）。
+        AssetKind::Installer | AssetKind::RawBinary => {
+            remove_other_staged(&dir, &dst);
+            std::fs::rename(&tmp, &dst)
+                .map_err(|e| crate::ui::i18n::tf("update.err_stage_rename", &[("e", &e)]))?;
+            (dst, info.kind)
         }
-        let _ = std::fs::remove_file(&tmp);
-        let extracted = dir.join(&binary_name);
-        if !extracted.exists() {
-            return Err(crate::ui::i18n::tf(
-                "update.err_missing_binary",
-                &[("name", &binary_name)],
-            ));
-        }
-        // 确认解压产物后再清理其他版本，最后返回二进制路径
-        remove_other_staged(&dir, &extracted);
-        extracted
-    } else {
-        remove_other_staged(&dir, &dst);
-        std::fs::rename(&tmp, &dst)
-            .map_err(|e| crate::ui::i18n::tf("update.err_stage_rename", &[("e", &e)]))?;
-        dst
     };
     // 非 Windows 平台补可执行位：File::create 落盘默认 0644，rename 保留权限，
     // 直接 spawn 会 EACCES —— 这正是 Linux/macOS 自更新必定失败的原因。
@@ -127,7 +131,15 @@ pub fn download_and_stage(
         version: info.version.clone(),
         path: staged_path,
         sha256,
+        kind: staged_kind,
     })
+}
+
+/// 暂存的最终文件名：三类资产统一取附件名。裸二进制与 7z 的附件名本就按 CI
+/// 命名约定生成（7z 解压产物另行以 [`binary_name_for`] 落名）；Setup 安装包
+/// 不解压，暂存名即 `-setup.exe` 附件名，[`parse_staged_name`] 据此回读类型。
+fn stage_final_name(info: &UpdateInfo) -> String {
+    info.asset_name.clone()
 }
 
 /// 计算文件的 sha256（小写 hex）。
@@ -452,39 +464,123 @@ fn fetch_expected_sha256(candidates: &[String]) -> Result<Option<String>, String
     Ok(None)
 }
 
+/// 暂存物的类型是否可用于当前安装模式：安装版只认 Setup 安装包，便携版只认
+/// 裸二进制（`SevenZ` 暂存物不存在——解压产物记 `RawBinary`，恒不允许）。
+///
+/// 模式过滤是硬约束：安装版绝不能走自替换（会绕开 Setup，破坏安装目录与
+/// 卸载信息的一致性），便携版也没法"运行"一个装去别处的 Setup——扫描到
+/// 与模式不符的暂存物时宁可重新下载，也不能装错形态。
+fn kind_allowed(kind: AssetKind, mode: InstallMode) -> bool {
+    matches!(
+        (mode, kind),
+        (InstallMode::Installed, AssetKind::Installer)
+            | (InstallMode::Portable, AssetKind::RawBinary)
+    )
+}
+
+/// 从候选中选出当前模式下可装、且比 `current` 新的最新版本（readdir 顺序
+/// 不保证有序）。类型不符或未比当前新的候选一律剔除，无可选返回 None。
+/// 版本相同的平局保留先见者：命名约定保证 (版本, 类型) 只对应一个确定文件名，
+/// 实际不会出现真正的平局。
+fn select_staged(
+    cands: Vec<(String, AssetKind, PathBuf)>,
+    current: &str,
+    mode: InstallMode,
+) -> Option<(String, PathBuf)> {
+    let mut best: Option<(String, PathBuf)> = None;
+    for (version, kind, path) in cands {
+        if !kind_allowed(kind, mode) || !is_newer(&version, current) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(v, _)| is_newer(&version, v)) {
+            best = Some((version, path));
+        }
+    }
+    best
+}
+
+/// 暂存版本是否已过期（≤ 当前运行版本）。过期档留着只会占盘并干扰下次扫描。
+fn is_staged_obsolete(version: &str, current: &str) -> bool {
+    !is_newer(version, current)
+}
+
 /// 多个版本并存时取最新版本（readdir 顺序不保证有序）。
 pub fn load_staged() -> Option<StagedUpdate> {
     let dir = stage_dir().ok()?;
-    let mut best: Option<StagedUpdate> = None;
+    let mut cands: Vec<(String, AssetKind, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(&dir).ok()?.flatten() {
         if !e.path().is_file() {
             continue;
         }
         let name = e.file_name();
         let name = name.to_string_lossy().to_string();
-        let Some(version) = parse_staged_name(&name) else {
+        let Some((version, kind)) = parse_staged_name(&name) else {
             continue;
         };
-        if !is_newer(&version, current_version()) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|b| is_newer(&version, &b.version)) {
-            // 启动扫描时重算哈希：安装同意标记绑定了它，缺了就无法判定"是否已同意"
-            let Ok(sha256) = file_sha256(&e.path()) else {
-                continue;
-            };
-            best = Some(StagedUpdate {
-                version,
-                path: e.path(),
-                sha256,
-            });
-        }
+        cands.push((version, kind, e.path()));
     }
-    best
+    let (version, path) = select_staged(cands, current_version(), install_mode())?;
+    // 类型从选中文件名按命名约定回读，与收集时的解析一致
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let kind = parse_staged_name(&name)?.1;
+    // 启动扫描时重算哈希：安装同意标记绑定了它，缺了就无法判定"是否已同意"
+    let sha256 = file_sha256(&path).ok()?;
+    Some(StagedUpdate {
+        version,
+        path,
+        sha256,
+        kind,
+    })
 }
 
-/// 安装暂存的更新：替换自身并拉起新进程（旧文件改名 `.old`，
-/// 新进程启动时由 [`cleanup_old`] 清理）。成功后调用方应退出当前进程。
+/// 启动时清理过期的暂存文件（版本 ≤ 当前运行版本）。
+///
+/// 典型残留：安装版静默安装成功后，Setup.exe 仍躺在暂存目录——新版本首启时
+/// 它已是"过期档"，不清掉会一直占着几十 MB。解析不出命名约定的文件不归这里管；
+/// 其中 `.tmp` 中间产物由 [`cleanup_old`] 清理。
+///
+/// 安装器的 `/LOG` 日志（`setup.log`）同样属于 OTA 残留：卸载器会删它，但暂存
+/// 目录不该一直留着，这里顺手做一次 best-effort 清理。
+pub fn remove_obsolete_staged() {
+    let Ok(dir) = stage_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if let Some((version, _)) = parse_staged_name(&name)
+            && is_staged_obsolete(&version, current_version())
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // setup.log 是静默安装器的日志，属 OTA 残留；删不掉（如仍被安装器占用）忽略
+    let _ = std::fs::remove_file(dir.join("setup.log"));
+}
+
+/// Setup.exe（Inno Setup）的静默安装参数：完全静默、不弹确认框、安装完不重启
+/// 系统；`/RELAUNCH=1` 交由安装器脚本在装完后重启应用，`/LOG` 把安装过程落盘
+/// 便于排障。含空格的路径由 std `Command` 统一加引号，这里不得自带引号。
+fn installer_args(log_path: &Path) -> Vec<String> {
+    vec![
+        "/VERYSILENT".to_string(),
+        "/SUPPRESSMSGBOXES".to_string(),
+        "/NORESTART".to_string(),
+        "/RELAUNCH=1".to_string(),
+        format!("/LOG={}", log_path.display()),
+    ]
+}
+
+/// 安装暂存的更新。成功后调用方应退出当前进程。
+///
+/// - 安装版（`kind == Installer`）：拉起暂存的 Setup.exe 静默安装（参数见
+///   [`installer_args`]），由安装器负责关闭本进程（Restart Manager）、替换
+///   文件并重启应用，本进程随调用方 exit 退出即可；
+/// - 便携版：自替换——旧文件改名 `.old`，新文件顶替原位并拉起新进程
+///   （新进程启动时由 [`cleanup_old`] 清理备份）。
 pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
     // 安装前复核：从"下载校验通过"到"下次启动安装"之间，暂存文件可能被替换或损坏
     let actual = file_sha256(&staged.path)?;
@@ -495,14 +591,38 @@ pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
         ));
     }
 
+    // 安装互斥：两个实例同时安装会互删暂存包、争抢同一个 .old
+    let lock = InstallLock::acquire()?;
+
+    // 安装版：拉起暂存的 Setup.exe 静默安装，由安装器负责关闭本进程、替换
+    // 文件并重启（Restart Manager 处理运行中的实例）。绝不能走下面的自替换
+    // ——那会绕开 Setup，破坏安装目录与卸载信息的一致性。
+    if staged.kind == AssetKind::Installer {
+        return match std::process::Command::new(&staged.path)
+            .args(installer_args(&stage_dir()?.join("setup.log")))
+            .spawn()
+        {
+            Ok(_) => {
+                clear_install_consent();
+                // 显式释放：调用方随后就 exit，Drop 不保证执行，残留锁会让下次安装被误判为并发
+                drop(lock);
+                Ok(())
+            }
+            Err(e) => Err(crate::ui::i18n::tf(
+                "update.err_spawn_installer",
+                &[("e", &e)],
+            )),
+        };
+    }
+
+    // 便携版自替换：旧文件改名 `.old`，新文件顶替原位并拉起新进程。
+    // 定位自身只在便携路径上做——安装版由 Setup 接管，`current_exe()` 失败
+    // （例如被移动/权限异常）不该阻止静默升级。
     let cur = std::env::current_exe()
         .map_err(|e| crate::ui::i18n::tf("update.err_locate_self", &[("e", &e)]))?;
     let mut old_name = cur.clone().into_os_string();
     old_name.push(".old");
     let old = PathBuf::from(old_name);
-
-    // 安装互斥：两个实例同时安装会互删暂存包、争抢同一个 .old
-    let lock = InstallLock::acquire()?;
 
     // 旧残留先清掉，避免改名失败
     let _ = std::fs::remove_file(&old);
@@ -592,6 +712,9 @@ const OLD_BACKUP_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 
 /// `.old` 是本版本唯一的回滚备份：**不能一启动就删**。策略是保留最近一份直到超过
 /// `OLD_BACKUP_KEEP`，更早的备份立即清理。
 pub fn cleanup_old() {
+    // 先清过期暂存（版本 ≤ 当前版本，如静默安装成功后遗留的 Setup.exe），
+    // 避免占盘的过期档被下次扫描反复看到
+    remove_obsolete_staged();
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
         && let Ok(entries) = std::fs::read_dir(dir)
@@ -672,10 +795,13 @@ mod tests {
     }
 
     fn info_with_asset_url(asset_url: &str) -> UpdateInfo {
+        let asset_name = asset_name_for("1.2.2");
+        let kind = kind_from_asset_name(&asset_name);
         UpdateInfo {
             version: "1.2.2".to_string(),
             notes: String::new(),
-            asset_name: asset_name_for("1.2.2"),
+            asset_name,
+            kind,
             asset_url: asset_url.to_string(),
             sha256_url: None,
             size: 0,
@@ -725,5 +851,81 @@ mod tests {
         assert_eq!(urls.len(), 3, "显式 + 构造 2 条，无重复: {urls:?}");
         assert!(urls[1].starts_with(GITEE_RELEASES_PAGE));
         assert!(urls.iter().all(|u| u.ends_with(".sha256")));
+    }
+
+    /// 安装包的暂存名必须能按命名约定回读：`stage_final_name` 的产物喂给
+    /// `parse_staged_name` 后应还原出同一 (版本, 类型)——两端约定漂移会让
+    /// 安装版下载完的 Setup.exe 在下次启动时扫不到，静默升级永久失效。
+    #[cfg(windows)]
+    #[test]
+    fn installer_stage_name_round_trips_through_parse() {
+        let mut info = info_with_asset_url("https://x/setup");
+        info.asset_name = setup_name_for("1.2.2");
+        info.kind = AssetKind::Installer;
+        let staged = stage_final_name(&info);
+        assert_eq!(
+            parse_staged_name(&staged),
+            Some(("1.2.2".to_string(), AssetKind::Installer))
+        );
+    }
+
+    /// 安装版静默升级的参数契约：固定四个静默/重启开关 + `/LOG` 落盘日志。
+    /// 参数串是安装器行为的关键约定，逐字节锁定（含空格路径不加自有引号，
+    /// 引号由 std Command 统一处理）。
+    #[test]
+    fn installer_args_pin_silent_contract() {
+        let args = installer_args(Path::new(r"C:\a b\setup.log"));
+        assert_eq!(
+            &args[..4],
+            &[
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/RELAUNCH=1"
+            ]
+        );
+        assert_eq!(args.last().unwrap(), r"/LOG=C:\a b\setup.log");
+    }
+
+    // setup 暂存名只在 Windows 产生/解析（见 parse_staged_name 的 cfg! 门控）
+    #[cfg(windows)]
+    #[test]
+    fn staged_kind_round_trips_through_parse() {
+        let name = setup_name_for("1.2.2");
+        let (v, k) = parse_staged_name(&name).unwrap();
+        assert_eq!((v.as_str(), k), ("1.2.2", AssetKind::Installer));
+    }
+
+    #[test]
+    fn staged_obsolete_includes_equal_version() {
+        assert!(is_staged_obsolete("1.2.5", "1.2.5"));
+        assert!(is_staged_obsolete("1.2.4", "1.2.5"));
+        assert!(!is_staged_obsolete("1.2.6", "1.2.5"));
+    }
+
+    #[test]
+    fn select_staged_filters_by_mode_and_picks_newest() {
+        let p = |n: &str| std::path::PathBuf::from(n);
+        let cands = vec![
+            ("1.0.0".to_string(), AssetKind::RawBinary, p("a")),
+            ("1.1.0".to_string(), AssetKind::Installer, p("b")),
+            ("1.2.0".to_string(), AssetKind::RawBinary, p("c")),
+        ];
+        assert_eq!(
+            select_staged(cands.clone(), "1.0.0", InstallMode::Installed),
+            Some(("1.1.0".to_string(), p("b")))
+        );
+        assert_eq!(
+            select_staged(cands, "1.0.0", InstallMode::Portable),
+            Some(("1.2.0".to_string(), p("c")))
+        );
+        assert_eq!(
+            select_staged(
+                vec![("1.0.0".to_string(), AssetKind::Installer, p("x"))],
+                "1.0.0",
+                InstallMode::Installed
+            ),
+            None
+        );
     }
 }

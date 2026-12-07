@@ -4,6 +4,11 @@
 # 与 GitHub Releases 资产命名完全一致）。与 GitHub 的分工不变：正式发布/OTA
 # 主渠道仍走 GitHub Release，这里提供国内直连可用的镜像下载。
 #
+# Release 上的资产由两端共同维护，因此发布步骤只做「创建或更新」：
+#   - 不存在则创建（正文取 tag message，归本流水线所有）；
+#   - 已存在则 PATCH 同步名称/正文，绝不整删重发——整删会连带抹掉
+#     .github/workflows/release.yml 镜像上来的 Windows 资产。
+#
 # 产物四件套（与 GitHub publish 一致，缺一不可——客户端 sha256 校验 fail-closed）：
 #   mqttx-v<ver>-x86_64-unknown-linux-gnu-mqttx            裸二进制
 #   mqttx-v<ver>-x86_64-unknown-linux-gnu-mqttx.sha256
@@ -20,7 +25,9 @@
 #     tag 与 Cargo.toml 的一致性校验由 GitHub Actions 在正式发布时把守。
 #   - Gitee v5 API 事实（2026-11 实测）：创建 Release 必须带 target_commitish
 #     （校验强制要求，tag 已存在时值被忽略）；Release 即建即发布（draft 参数
-#     无效）；PATCH 必须带全 tag_name/name/body；附件上传走
+#     无效）；PATCH 必须带全 tag_name/name/body；按 tag 查 Release 用
+#     /releases/tags/{tag}（单数 /releases/tag/{tag} 返回 404 HTML）；
+#     附件列表 /releases/{id}/attach_files 返回数组，上传走
 #     POST /releases/{id}/attach_files（multipart）。
 #   - 7z 单条目约定：归档内恰好一个条目且名字=裸二进制名（客户端解压后按此
 #     名校验安装），因此先复制到临时目录以产物名命名再压缩。
@@ -104,30 +111,69 @@ stages:
               ver="$(grep -m1 '^version' gpui-app/Cargo.toml | cut -d'"' -f2)"
               tag="v${ver}"
               api="https://gitee.com/api/v5/repos/LiJoeAllen/mqttx/releases"
-              # 幂等：先删同 tag 旧 Release 再重发（tag 本身保留不动）。
+              # 幂等：不存在则创建（正文归本流水线所有），已存在则 PATCH
+              # 同步名称/正文，绝不整删重发——整删会连带抹掉 Windows 资产。
               # 注意 404 不能用 curl -f，否则 set -e 直接退出。
-              old_id="$(curl -sS "$api/tag/$tag?access_token=$GITEE_TOKEN" \
-                | jq -r '.id? // empty' || true)"
-              if [ -n "$old_id" ]; then
-                curl -sS -X DELETE "$api/$old_id?access_token=$GITEE_TOKEN"
-                echo "已删除旧 Release(id=$old_id)"
-              fi
               # 正文取附注 tag 的 message（GITEE_COMMIT_MESSAGE 对 tag push 即
               # tag message）；空的回退为 tag 名。
               payload="$(jq -n --arg tag "$tag" \
                 --arg body "${GITEE_COMMIT_MESSAGE:-$tag}" \
                 '{tag_name:$tag, name:$tag, body:$body,
                   target_commitish:"master", draft:false, prerelease:false}')"
-              rid="$(curl -sS -X POST "$api?access_token=$GITEE_TOKEN" \
-                -H 'Content-Type: application/json' -d "$payload" \
-                | jq -r '.id? // empty')"
-              if [ -z "$rid" ]; then
-                echo "创建 Gitee Release 失败" >&2
-                exit 1
+              # 名称/正文同步（PATCH）。失败只告警不判红：正文是次要信息，
+              # 附件上传才是发布的关键。
+              sync_release() {
+                if curl -sS -f -X PATCH "$api/$rid?access_token=$GITEE_TOKEN" \
+                  -H 'Content-Type: application/json' -d "$payload" >/dev/null; then
+                  echo "已更新 Release(id=$rid) 名称/正文"
+                else
+                  echo "警告：更新 Release(id=$rid) 名称/正文失败，正文可能滞后" >&2
+                fi
+              }
+              rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" \
+                | jq -r '.id? // empty' || true)"
+              if [ -n "$rid" ]; then
+                echo "已有 Release(id=$rid)，保留其他渠道附件"
+                sync_release
+              else
+                rid="$(curl -sS -X POST "$api?access_token=$GITEE_TOKEN" \
+                  -H 'Content-Type: application/json' -d "$payload" \
+                  | jq -r '.id? // empty' || true)"
+                # 与镜像作业并发创建时，输的一方会拿不到 id：回读一次；回读
+                # 命中说明对端抢先建了（正文=tag），仍要 PATCH 拿回正文归属。
+                if [ -z "$rid" ]; then
+                  rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" \
+                    | jq -r '.id? // empty' || true)"
+                  if [ -n "$rid" ]; then
+                    echo "创建冲突，复用既有 Release(id=$rid)"
+                    sync_release
+                  fi
+                fi
+                if [ -z "$rid" ]; then
+                  echo "创建 Gitee Release 失败" >&2
+                  exit 1
+                fi
               fi
+              ok=0
+              total=0
               for f in dist/*; do
-                curl -sS -X POST "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
-                  -F "file=@$f" >/dev/null
-                echo "已上传附件: $(basename "$f")"
+                total=$((total + 1))
+                name="$(basename "$f")"
+                # 复用 Release 重跑会撞上次留下的同名附件（上传直接 400），
+                # 先按名删；查不到（含错误响应体导致 jq 失败）就跳过，别让
+                # 流水线变红。
+                aid="$(curl -sS "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
+                  | jq -r --arg n "$name" 'first(.[]? | select(.name==$n) | .id) // empty' \
+                  || true)"
+                if [ -n "$aid" ] && [ "$aid" != "null" ]; then
+                  curl -sS -X DELETE "$api/$rid/attach_files/$aid?access_token=$GITEE_TOKEN" || true
+                fi
+                if curl -sS -f -X POST "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
+                  -F "file=@$f" >/dev/null; then
+                  ok=$((ok + 1))
+                  echo "已上传附件: $name"
+                else
+                  echo "警告：上传附件失败: $name" >&2
+                fi
               done
-              echo "已发布 Gitee Release $tag（$(ls dist | wc -l) 个附件）"
+              echo "已发布 Gitee Release $tag（已上传 ${ok}/${total} 个附件）"

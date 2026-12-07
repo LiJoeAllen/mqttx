@@ -3,6 +3,7 @@
 //! - [`check`] 检查最新版本与资产挑选（GitHub API → GitHub 页面 302 →
 //!   Gitee 列表 API → Gitee 页面 302，逐级兜底）
 //! - [`install`] 下载暂存（多通道重试+断点续传）、校验安装、同意标记与清理
+//! - [`mode`] 判定运行模式（安装版/便携版），决定资产挑选与安装分流
 //!
 //! 本模块只暴露版本比较/资产命名等纯工具与二级模块的公开 API。
 
@@ -10,12 +11,14 @@ use std::path::PathBuf;
 
 mod check;
 mod install;
+mod mode;
 
 pub use check::{check_and_download, check_latest, pick_assets};
 pub use install::{
     cleanup_old, clear_install_consent, discard_staged, download_and_stage,
     install_consent_matches, install_staged, load_staged, mark_install_consent,
 };
+pub use mode::install_mode;
 
 /// 主更新源（GitHub Releases；仓库公开，API 与附件下载均无需认证）。
 ///
@@ -44,6 +47,13 @@ pub const GITCODE_RELEASES_PAGE: &str = "https://gitcode.com/JoeAllen/mqttx/rele
 /// 更新源展示名（设置对话框「关于」）。
 pub const UPDATE_SOURCE: &str = "GitHub + Gitee";
 
+/// Windows Setup 安装包的 Inno Setup AppId（打包端 .iss 脚本与此一致）。
+/// 后续安装路径用它识别本应用的安装实例（注册表卸载信息、安装目录）。
+pub const INSTALL_APP_ID: &str = "{6F2A9C41-3D7B-4E58-9A1C-B8E4D5F60721}";
+/// Windows 卸载注册表子键（Inno Setup 默认命名：`{AppId}_is1`）。
+/// 据此判断当前是否为「已安装」（Setup）版本，决定更新走静默安装还是自替换。
+pub const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6F2A9C41-3D7B-4E58-9A1C-B8E4D5F60721}_is1";
+
 const HTTP_TIMEOUT_SECS: u64 = 30;
 
 /// 更新成功的来源渠道（展示与错误提示用）。
@@ -69,6 +79,26 @@ impl SourceKind {
     }
 }
 
+/// 更新交付形态：决定安装路径走 Setup 静默安装还是自替换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    /// 已安装版（Setup 安装，注册表有卸载信息）→ 静默安装新 Setup。
+    Installed,
+    /// 便携版（裸二进制 / 7z 解压运行）→ 沿用自替换安装。
+    Portable,
+}
+
+/// 附件（及暂存物）的类型，由命名约定判定（见 [`kind_from_asset_name`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind {
+    /// Windows Setup 安装包（`-{triple}-setup.exe`）。
+    Installer,
+    /// 7z 压缩包（下载后解压出裸二进制暂存）。
+    SevenZ,
+    /// 裸二进制（旧发布方式的回退路径）。
+    RawBinary,
+}
+
 /// 发现的可用更新。
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -78,6 +108,8 @@ pub struct UpdateInfo {
     pub notes: String,
     /// 附件名（判断 7z 压缩包 / 裸二进制）
     pub asset_name: String,
+    /// 附件类型（Setup 安装包 / 7z / 裸二进制），由附件名按命名约定判定
+    pub kind: AssetKind,
     /// 平台对应产物下载地址
     pub asset_url: String,
     /// sha256 校验文件地址（若 Release 提供了 `.sha256` 侧车）
@@ -123,6 +155,24 @@ pub fn binary_name_for(version: &str) -> String {
 /// 某版本的 7z 压缩附件名（打包端与此约定一致；内部为 [`binary_name_for`]）。
 pub fn asset_name_for(version: &str) -> String {
     format!("{}.7z", binary_name_for(version))
+}
+
+/// 某版本的 Windows Setup 安装包附件名（与 CI 的命名约定
+/// `mqttx-v<ver>-<triple>-setup.exe` 一致；仅 Windows 平台会发布该产物）。
+pub fn setup_name_for(version: &str) -> String {
+    format!("mqttx-v{version}-{}-setup.exe", platform_triple())
+}
+
+/// 按命名约定从附件名判定其类型：`-setup.exe` 后缀 → Installer，
+/// `.7z` 后缀 → SevenZ，其余 → RawBinary。
+pub fn kind_from_asset_name(name: &str) -> AssetKind {
+    if name.ends_with("-setup.exe") {
+        AssetKind::Installer
+    } else if name.ends_with(".7z") {
+        AssetKind::SevenZ
+    } else {
+        AssetKind::RawBinary
+    }
 }
 
 /// 去掉 v 前缀与预发布后缀（`-` 及之后），返回数字主体。
@@ -173,18 +223,30 @@ pub struct StagedUpdate {
     /// 压缩包**，这里是**解压/落盘后的最终二进制**。安装同意标记绑定该哈希，安装前
     /// 也会用它复核，防止"下载校验通过"到"下次启动安装"之间文件被替换。
     pub sha256: String,
+    /// 暂存物的类型（从暂存文件名按命名约定解析）
+    pub kind: AssetKind,
 }
 
-/// 预发布后缀原样保留。
-pub fn parse_staged_name(name: &str) -> Option<String> {
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let suffix = format!("-{}-mqttx{ext}", platform_triple());
+/// 从暂存文件名解析「版本号 + 类型」，预发布后缀原样保留。
+///
+/// 与 [`setup_name_for`] / [`binary_name_for`] 的命名约定互逆：
+/// `-setup.exe` 后缀（仅 Windows 会下载）→ Installer；`-{triple}-mqttx{ext}`
+/// 后缀 → RawBinary；`.tmp` 中间产物与陌生命名一律返回 None。
+pub fn parse_staged_name(name: &str) -> Option<(String, AssetKind)> {
     if name.contains(".tmp") {
         return None;
     }
-    name.strip_prefix("mqttx-v")?
-        .strip_suffix(&suffix)
-        .map(|s| s.to_string())
+    let body = name.strip_prefix("mqttx-v")?;
+    if cfg!(windows) {
+        let setup_suffix = format!("-{}-setup.exe", platform_triple());
+        if let Some(v) = body.strip_suffix(&setup_suffix) {
+            return Some((v.to_string(), AssetKind::Installer));
+        }
+    }
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let suffix = format!("-{}-mqttx{ext}", platform_triple());
+    body.strip_suffix(&suffix)
+        .map(|v| (v.to_string(), AssetKind::RawBinary))
 }
 
 #[cfg(test)]
@@ -207,20 +269,47 @@ mod tests {
         assert_eq!(parse_version("v1.2.3"), vec![1, 2, 3]);
     }
 
+    #[test]
+    fn setup_name_matches_ci_convention() {
+        assert_eq!(
+            setup_name_for("1.2.6"),
+            format!("mqttx-v1.2.6-{}-setup.exe", platform_triple())
+        );
+    }
+
+    #[test]
+    fn kind_from_asset_name_maps_by_suffix() {
+        assert_eq!(
+            kind_from_asset_name(&setup_name_for("1.0")),
+            AssetKind::Installer
+        );
+        assert_eq!(
+            kind_from_asset_name(&asset_name_for("1.0")),
+            AssetKind::SevenZ
+        );
+        assert_eq!(
+            kind_from_asset_name(&binary_name_for("1.0")),
+            AssetKind::RawBinary
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn staged_name_parsing_keeps_prerelease_suffix() {
-        let triple = platform_triple();
         assert_eq!(
-            parse_staged_name(&format!("mqttx-v1.0.3-{triple}-mqttx.exe")),
-            Some("1.0.3".to_string())
+            parse_staged_name(&setup_name_for("1.0.3-beta.1")),
+            Some(("1.0.3-beta.1".into(), AssetKind::Installer))
         );
         assert_eq!(
-            parse_staged_name(&format!("mqttx-v1.0.3-beta.1-{triple}-mqttx.exe")),
-            Some("1.0.3-beta.1".to_string())
+            parse_staged_name(&binary_name_for("1.0.3")),
+            Some(("1.0.3".into(), AssetKind::RawBinary))
         );
         assert_eq!(
-            parse_staged_name(&format!("mqttx-v1.0.3-{triple}-mqttx.exe.1234.56.tmp")),
+            parse_staged_name(&binary_name_for("1.0.3-beta.1")),
+            Some(("1.0.3-beta.1".into(), AssetKind::RawBinary))
+        );
+        assert_eq!(
+            parse_staged_name(&format!("{}.1234.56.tmp", binary_name_for("1.0.3"))),
             None
         );
         assert_eq!(parse_staged_name("其他文件.exe"), None);
@@ -268,7 +357,8 @@ mod tests {
                 {"name": n_7z_sha, "size": 65, "browser_download_url": "https://x/bin.7z.sha256"}
             ]
         });
-        let (name, url, size, sha) = pick_assets(&rel).expect("应选中 7z");
+        let (name, url, size, sha) =
+            check::pick_assets_with_mode(&rel, InstallMode::Portable).expect("应选中 7z");
         assert!(name.ends_with(".7z"), "应优先 7z 压缩包，实际 {name}");
         assert_eq!(url, "https://x/bin.7z");
         assert_eq!(size, 9000000);
@@ -289,7 +379,8 @@ mod tests {
                 {"name": n_sha, "size": 65, "browser_download_url": "https://x/bin.sha256"}
             ]
         });
-        let (name, url, _size, sha) = pick_assets(&rel).expect("应回退裸二进制");
+        let (name, url, _size, sha) =
+            check::pick_assets_with_mode(&rel, InstallMode::Portable).expect("应回退裸二进制");
         assert!(name.ends_with(bin), "实际 {name}");
         assert_eq!(url, "https://x/bin");
         assert_eq!(sha.as_deref(), Some("https://x/bin.sha256"));
@@ -309,7 +400,10 @@ mod tests {
                  "browser_download_url": "https://x/dbg"}
             ]
         });
-        assert!(pick_assets(&rel).is_none(), "非约定命名的附件不应被选中");
+        assert!(
+            check::pick_assets_with_mode(&rel, InstallMode::Portable).is_none(),
+            "非约定命名的附件不应被选中"
+        );
     }
 
     #[test]
@@ -323,7 +417,7 @@ mod tests {
         });
         if cfg!(windows) {
             // 只有侧车、没有主体 → 不应选中侧车
-            assert!(pick_assets(&rel).is_none());
+            assert!(check::pick_assets_with_mode(&rel, InstallMode::Portable).is_none());
         }
     }
 }

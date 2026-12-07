@@ -136,6 +136,29 @@ jobs:
       - name: Build
         run: cargo build --release -p mqttx-desktop --target ${{ matrix.target }}
 
+      # 安装器脚本引用的 languages\ChineseSimplified.isl 依赖 Inno Setup 6.5.0+，
+      # ArchitecturesAllowed=x64compatible 需 6.3+。choco 装的是最新稳定版，这里再断言
+      # 一次版本，让陈旧镜像在编译前就报错，而不是卡在编译中途。
+      - name: Install Inno Setup
+        if: matrix.os == 'windows-latest'
+        run: choco install innosetup --no-progress -y
+
+      - name: Compile Setup.exe
+        if: matrix.os == 'windows-latest'
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $v = [version](Get-Item $iscc).VersionInfo.ProductVersion
+          if ($v -lt [version]'6.5') { throw "Inno Setup >= 6.5 required, found $v" }
+          # meta 输出的 version 是 tag（v1.2.6），而 .iss 的 OutputBaseFilename 自身
+          # 已带前缀 `mqttx-v{...}`。把带 v 的 tag 直接传进去会产出 `mqttx-vv1.2.6-...`，
+          # 与后续 Stage 步骤的约定名对不上，Windows job 直接失败。
+          $tag = '${{ needs.meta.outputs.version }}'
+          $appVer = $tag.TrimStart('v')
+          & $iscc /DMyAppVersion=$appVer `
+            /DBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx.exe" `
+            /DSetupOutputDir="$env:GITHUB_WORKSPACE\dist-setup" `
+            "$env:GITHUB_WORKSPACE\gpui-app\installer\mqttx.iss"
+
       - name: Stage artifact
         shell: bash
         run: |
@@ -151,6 +174,26 @@ jobs:
             shasum -a 256 "$dst" > "$dst.sha256"
           fi
           echo "ASSET_DIR=$out" >> "$GITHUB_ENV"
+
+      # Setup.exe 与裸二进制同落 dist-<target>，随 upload-artifact 一起上传、随 publish
+      # 一起发布；侧车 .sha256 让客户端校验安装包后再静默升级。
+      - name: Stage Setup.exe (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          ver="${{ needs.meta.outputs.version }}"
+          out="dist-${{ matrix.target }}"
+          expected="dist-setup/mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe"
+          # 断言产物名：编译侧传错版本前缀（如 vv1.2.6）时在这里报清楚，
+          # 而不是让 cp 抛一句没有上下文的 "No such file"。
+          test -f "$expected" || {
+            echo "Setup.exe 命名不符约定: $expected" >&2
+            ls dist-setup >&2
+            exit 1
+          }
+          cp "$expected" "$out/"
+          (cd "$out" && sha256sum "mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe" \
+            > "mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
@@ -188,7 +231,7 @@ jobs:
           stage="$(mktemp -d)"
           for f in artifacts/mqttx-${VER}-*; do
             name="$(basename "$f")"
-            case "$name" in *.sha256) continue ;; esac
+            case "$name" in *.sha256|*-setup.exe) continue ;; esac
             cp -f "$f" "$stage/$name"
             (cd "$stage" && 7z a -y -mx=9 "$OLDPWD/artifacts/$name.7z" "$name")
             (cd artifacts && sha256sum "$name.7z" > "$name.7z.sha256")
@@ -237,3 +280,67 @@ jobs:
           fi
           [ -n "$notes_file" ] && rm -f "$notes_file"
           gh release upload "$VER" -R "$GITHUB_REPOSITORY" artifacts/* --clobber
+
+  # ─── 镜像到 Gitee Release ────────────────────────────────────
+  # 国内 GitHub 不可达时，已安装客户端仍能从 Gitee 下载安装包。Release 正文归
+  # Gitee Go 维护：缺失时创建（正文=tag 名），已存在则只读，绝不 PATCH。
+  mirror-gitee:
+    name: Mirror Windows assets to Gitee
+    needs: [meta, publish]
+    runs-on: ubuntu-latest
+    # Gitee 凭据只给本 job。job 级 if 读不到 env 上下文，故守卫放在各 step 的 if。
+    env:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+    steps:
+      - name: Download Windows assets
+        if: env.GITEE_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.meta.outputs.version }}
+        run: gh release download "$VER" -R "$GITHUB_REPOSITORY" -D gitee-assets -p '*windows-msvc*'
+
+      - name: Upload to Gitee release
+        if: env.GITEE_TOKEN != ''
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          api="https://gitee.com/api/v5/repos/LiJoeAllen/mqttx/releases"
+          tag="$VER"
+          rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" | jq -r '.id? // empty')"
+          if [ -z "$rid" ]; then
+            payload="$(jq -n --arg tag "$tag" \
+              '{tag_name:$tag, name:$tag, body:$tag, target_commitish:"master",
+                draft:false, prerelease:false}')"
+            rid="$(curl -sS -X POST "$api?access_token=$GITEE_TOKEN" \
+              -H 'Content-Type: application/json' -d "$payload" | jq -r '.id? // empty')"
+          fi
+          # 创建冲突（并发已建）或接口报错时回读一次；仍拿不到 id 才失败。
+          if [ -z "$rid" ]; then
+            rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" | jq -r '.id? // empty')"
+          fi
+          if [ -z "$rid" ]; then echo "创建 Gitee Release 失败" >&2; exit 1; fi
+          # 空目录/下载失败时明确报错，而不是输出一句 "已镜像 0/0" 就成功
+          files=(gitee-assets/*)
+          total=${#files[@]}
+          if [ "$total" -eq 0 ]; then
+            echo "gitee-assets 为空：Windows 资产下载失败或无匹配附件，拒绝继续" >&2
+            exit 1
+          fi
+          ok=0
+          for f in "${files[@]}"; do
+            name="$(basename "$f")"
+            aid="$(curl -sS "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
+              | jq -r --arg n "$name" 'first(.[]? | select(.name==$n) | .id) // empty')"
+            if [ -n "$aid" ] && [ "$aid" != "null" ]; then
+              curl -sS -X DELETE "$api/$rid/attach_files/$aid?access_token=$GITEE_TOKEN" || true
+            fi
+            if curl -sS -f -X POST "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
+              -F "file=@$f"; then
+              ok=$((ok + 1))
+            else
+              echo "上传失败（可能同名附件已存在）: $name"
+            fi
+          done
+          echo "已镜像 ${ok}/${total} 个 Windows 资产到 Gitee $tag"

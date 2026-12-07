@@ -26,12 +26,56 @@ pub(super) fn http_get_json(url: &str) -> Result<serde_json::Value, String> {
         .map_err(|e| crate::ui::i18n::tf("update.err_parse_response", &[("e", &e)]))
 }
 
+/// 从 Release JSON 里挑选当前平台的产物与 sha256 侧车（按当前运行模式分派）。
 pub fn pick_assets(rel: &serde_json::Value) -> Option<(String, String, u64, Option<String>)> {
+    pick_assets_with_mode(rel, install_mode())
+}
+
+/// 按安装模式挑选产物与 `.sha256` 侧车。
+///
+/// - 安装版（仅 Windows 有此形态）：**只认**约定命名的 Setup 安装包
+///   `mqttx-v<ver>-<triple>-setup.exe`，整名相等才匹配（`.sha256` 侧车与
+///   其它命名一律排除）；没有就返回 None 让调用方报 `update.err_no_asset`
+///   —— 绝不能拿 7z/裸二进制回退成自替换，否则会绕过安装器的版本簿记
+///   （注册表卸载信息、安装目录）覆盖一个 Setup 安装。
+/// - 便携版/非 Windows：沿用两轮匹配 7z → 裸二进制（兼容旧发布方式）；
+///   `-setup.exe` 命名不含二进制名后缀，永不入选。
+pub(crate) fn pick_assets_with_mode(
+    rel: &serde_json::Value,
+    mode: InstallMode,
+) -> Option<(String, String, u64, Option<String>)> {
     let assets = rel.get("assets")?.as_array()?;
-    let triple = platform_triple();
-    // 产物命名约定：`mqttx-v<ver>-<triple>-mqttx[.exe]`（压缩包再加 `.7z`）。
+
+    if mode == InstallMode::Installed {
+        let tag = rel.get("tag_name").and_then(|t| t.as_str())?;
+        let setup = setup_name_for(tag.trim_start_matches('v'));
+        for a in assets {
+            let Some(name) = a.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            // 整名相等（非后缀匹配）+ 显式排除侧车：双重防御确保
+            // `<asset>.sha256` 之类附件绝不会被当成安装包
+            if name != setup || name.ends_with(".sha256") {
+                continue;
+            }
+            let Some(url) = a.get("browser_download_url").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            return Some((
+                name.to_string(),
+                url.to_string(),
+                size,
+                sidecar_url(assets, name),
+            ));
+        }
+        return None;
+    }
+
+    // 便携版产物命名约定：`mqttx-v<ver>-<triple>-mqttx[.exe]`（压缩包再加 `.7z`）。
     // 必须按固定后缀精确匹配：非 Windows 下扩展名为空串时 `ends_with("")` 恒真，
     // 任何含三元组的附件（.tar.gz/.deb/.txt）都会被当成可执行文件下载并替换自身。
+    let triple = platform_triple();
     let bin_name = if cfg!(windows) { "mqttx.exe" } else { "mqttx" };
 
     // 第一轮 7z 压缩包，第二轮裸二进制
@@ -52,16 +96,21 @@ pub fn pick_assets(rel: &serde_json::Value) -> Option<(String, String, u64, Opti
             let url = url.to_string();
             let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
             // 侧车命名：<asset>.sha256
-            let sha = assets
-                .iter()
-                .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(&format!("{name}.sha256")))
-                .and_then(|b| b.get("browser_download_url"))
-                .and_then(|u| u.as_str())
-                .map(|s| s.to_string());
+            let sha = sidecar_url(assets, name);
             return Some((name.to_string(), url, size, sha));
         }
     }
     None
+}
+
+/// 在附件清单里找 `<asset>.sha256` 侧车的下载地址（缺侧车返回 None）。
+fn sidecar_url(assets: &[serde_json::Value], asset: &str) -> Option<String> {
+    assets
+        .iter()
+        .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(&format!("{asset}.sha256")))
+        .and_then(|b| b.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .map(|s| s.to_string())
 }
 
 /// 检查更新。返回 Ok(None) 表示已是最新。
@@ -127,6 +176,7 @@ fn check_latest_via_api() -> Result<Option<UpdateInfo>, String> {
             &[("tag", &tag), ("triple", &platform_triple())],
         ));
     };
+    let kind = kind_from_asset_name(&name);
     Ok(Some(UpdateInfo {
         version: tag.trim_start_matches('v').to_string(),
         notes: rel
@@ -135,6 +185,7 @@ fn check_latest_via_api() -> Result<Option<UpdateInfo>, String> {
             .unwrap_or_default()
             .to_string(),
         asset_name: name,
+        kind,
         asset_url: url,
         sha256_url: sha,
         size,
@@ -177,6 +228,7 @@ fn check_latest_via_gitee_api() -> Result<Option<UpdateInfo>, String> {
             &[("tag", &tag), ("triple", &platform_triple())],
         ));
     };
+    let kind = kind_from_asset_name(&name);
     Ok(Some(UpdateInfo {
         version: tag.trim_start_matches('v').to_string(),
         notes: first
@@ -185,6 +237,7 @@ fn check_latest_via_gitee_api() -> Result<Option<UpdateInfo>, String> {
             .unwrap_or_default()
             .to_string(),
         asset_name: name,
+        kind,
         asset_url: url,
         sha256_url: sha,
         // Gitee 列表 JSON 的 assets 不带 size 字段，unwrap_or(0) → 进度未知、大小对账跳过
@@ -218,18 +271,35 @@ fn latest_tag_via_redirect(page: &str) -> Result<(String, String), String> {
     Ok((tag.to_string(), page.to_string()))
 }
 
-/// 从 tag 按命名约定构造重定向路径的 UpdateInfo（GitHub/Gitee 共用）。
+/// 从 tag 按命名约定构造重定向路径的 UpdateInfo（GitHub/Gitee 共用）；
+/// 附件按当前运行模式选择（见 [`update_info_from_tag_with_mode`]）。
 fn update_info_from_tag(tag: &str, source: SourceKind, page: &str) -> UpdateInfo {
+    update_info_from_tag_with_mode(tag, source, page, install_mode())
+}
+
+/// [`update_info_from_tag`] 的显式模式版本：安装版按约定构造 Setup 安装包名
+/// （`mqttx-v<ver>-<triple>-setup.exe`），便携版构造 7z 压缩包名；类型一律由
+/// 附件名按命名约定判定。重定向发现拿不到资产清单，下载与 `.sha256` 侧车
+/// URL 按约定拼出，完整性由下载阶段强制 sha256 校验兜底。
+fn update_info_from_tag_with_mode(
+    tag: &str,
+    source: SourceKind,
+    page: &str,
+    mode: InstallMode,
+) -> UpdateInfo {
     let version = tag.trim_start_matches('v');
-    let triple = platform_triple();
-    let bin = if cfg!(windows) { "mqttx.exe" } else { "mqttx" };
-    // 与 publish 脚本/工作流的产物命名约定一致（pick_assets 同款匹配规则）
-    let asset_base = format!("mqttx-v{version}-{triple}-{bin}");
-    let asset = format!("{asset_base}.7z");
+    // 与 publish 脚本/工作流的产物命名约定一致（pick_assets 同款匹配规则）：
+    // 安装版下载 Setup 安装包走静默安装，便携版下载 7z 压缩包走自替换
+    let asset = if mode == InstallMode::Installed {
+        setup_name_for(version)
+    } else {
+        asset_name_for(version)
+    };
     UpdateInfo {
         version: version.to_string(),
         notes: String::new(),
         asset_name: asset.clone(),
+        kind: kind_from_asset_name(&asset),
         asset_url: format!("{page}/download/{tag}/{asset}"),
         sha256_url: Some(format!("{page}/download/{tag}/{asset}.sha256")),
         size: 0,
@@ -347,7 +417,8 @@ mod tests {
                  "browser_download_url": format!("https://gitee.com/x/dl/{base}.7z.sha256")}
             ]
         });
-        let (name, _url, size, sha) = pick_assets(&rel).expect("应选中 Gitee 形状的 7z");
+        let (name, _url, size, sha) =
+            pick_assets_with_mode(&rel, InstallMode::Portable).expect("应选中 Gitee 形状的 7z");
         assert!(name.ends_with(".7z"));
         assert_eq!(size, 0, "Gitee 无 size 字段应落 0");
         assert_eq!(
@@ -356,10 +427,85 @@ mod tests {
         );
     }
 
+    /// 安装版只认 Setup 安装包：Release 只有 7z/裸二进制时必须返回 None
+    /// （调用方报 update.err_no_asset），绝不能退回自替换覆盖安装目录。
+    #[test]
+    fn pick_assets_installed_requires_setup_only() {
+        let triple = platform_triple();
+        let bin = if cfg!(windows) { "mqttx.exe" } else { "mqttx" };
+        let base = format!("mqttx-v1.0.1-{triple}-{bin}");
+        let rel = serde_json::json!({
+            "tag_name": "v1.0.1",
+            "assets": [
+                {"name": format!("{base}.7z"), "size": 1, "browser_download_url": "https://x/7z"},
+                {"name": base, "size": 1, "browser_download_url": "https://x/raw"}
+            ]
+        });
+        assert!(pick_assets_with_mode(&rel, InstallMode::Installed).is_none());
+    }
+
+    /// 安装版正例：Release 同时带 Setup / 7z / 裸 exe 时只选 Setup，
+    /// 并带回它的 `.sha256` 侧车与大小；同平台的兄弟资产一概忽略。
+    /// 这是 OTA 正常升级路径的地基——选错就等于安装版退回自替换。
+    #[test]
+    fn pick_assets_installed_selects_setup_with_sidecar() {
+        let setup = setup_name_for("1.0.1");
+        let setup_sha = format!("{setup}.sha256");
+        let bin = binary_name_for("1.0.1");
+        // 兄弟资产按同一 triple 构造，确保它们真会被便携逻辑选中，
+        // 从而证明被忽略是模式过滤而非命名不匹配
+        let sevenz = asset_name_for("1.0.1");
+        let rel: serde_json::Value = serde_json::json!({
+            "tag_name": "v1.0.1",
+            "assets": [
+                {"name": sevenz, "size": 9_000_000,
+                 "browser_download_url": "https://x/portable.7z"},
+                {"name": bin, "size": 19_000_000,
+                 "browser_download_url": "https://x/portable.exe"},
+                {"name": setup, "size": 12_345_678,
+                 "browser_download_url": "https://x/download/setup"},
+                {"name": setup_sha, "size": 65,
+                 "browser_download_url": "https://x/download/setup.sha256"}
+            ]
+        });
+        let (name, url, size, sha) =
+            pick_assets_with_mode(&rel, InstallMode::Installed).expect("安装版应选中 Setup");
+        assert_eq!(name, setup_name_for("1.0.1"));
+        assert_eq!(url, "https://x/download/setup");
+        assert_eq!(size, 12_345_678);
+        assert_eq!(sha.as_deref(), Some("https://x/download/setup.sha256"));
+        assert!(!name.ends_with(".sha256"));
+        assert_ne!(name, asset_name_for("1.0.1"), "不得选中同平台的 7z");
+        assert_ne!(name, binary_name_for("1.0.1"), "不得选中同平台的裸二进制");
+    }
+
+    /// 便携版永不选中 Setup 安装包：两轮匹配的命名约定不含 `-setup.exe`。
+    #[test]
+    fn pick_assets_portable_never_setup() {
+        let triple = platform_triple();
+        let bin = if cfg!(windows) { "mqttx.exe" } else { "mqttx" };
+        let base = format!("mqttx-v1.0.1-{triple}-{bin}");
+        let setup = format!("mqttx-v1.0.1-{triple}-setup.exe");
+        let rel = serde_json::json!({
+            "tag_name": "v1.0.1",
+            "assets": [
+                {"name": setup, "size": 1, "browser_download_url": "https://x/setup"},
+                {"name": format!("{base}.7z"), "size": 1, "browser_download_url": "https://x/7z"}
+            ]
+        });
+        let (name, ..) = pick_assets_with_mode(&rel, InstallMode::Portable).unwrap();
+        assert!(name.ends_with(".7z"));
+    }
+
     /// 重定向路径的 URL 构造：Gitee 页面与 GitHub 同构，按约定拼下载与侧车地址。
     #[test]
     fn update_info_from_tag_builds_convention_urls() {
-        let info = update_info_from_tag("v1.2.2", SourceKind::GiteeRedirect, GITEE_RELEASES_PAGE);
+        let info = update_info_from_tag_with_mode(
+            "v1.2.2",
+            SourceKind::GiteeRedirect,
+            GITEE_RELEASES_PAGE,
+            InstallMode::Portable,
+        );
         let asset = asset_name_for("1.2.2");
         assert_eq!(info.version, "1.2.2");
         assert_eq!(info.source, SourceKind::GiteeRedirect);
@@ -373,5 +519,22 @@ mod tests {
         );
         assert_eq!(info.size, 0);
         assert!(info.notes.is_empty());
+    }
+
+    /// 重定向路径按模式构造附件：安装版拼 Setup 安装包名（类型 = Installer）。
+    #[test]
+    fn update_info_from_tag_installed_builds_setup_url() {
+        let info = update_info_from_tag_with_mode(
+            "v1.2.2",
+            SourceKind::GitHubRedirect,
+            RELEASES_PAGE,
+            InstallMode::Installed,
+        );
+        assert_eq!(
+            info.asset_name,
+            format!("mqttx-v1.2.2-{}-setup.exe", platform_triple())
+        );
+        assert_eq!(info.kind, AssetKind::Installer);
+        assert!(info.asset_url.ends_with("-setup.exe"));
     }
 }

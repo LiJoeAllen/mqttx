@@ -74,7 +74,8 @@ gpui-app/
 │   ├── update/              # OTA 自更新（GitHub 主源 + Gitee 镜像兜底）
 │   │   ├── mod.rs           #   门面：版本比较、资产命名约定
 │   │   ├── check.rs         #   检查最新版本与资产挑选
-│   │   └── install.rs       #   7z 下载暂存、sha256 校验、自替换安装
+│   │   ├── mode.rs          #   安装版/便携版运行模式判定
+│   │   └── install.rs       #   下载暂存、sha256 校验；安装版 Setup 静默安装 / 便携版自替换
 │   ├── store.rs             # JSON 持久化（损坏备份与 fsync）
 │   ├── sysmon.rs            # 自身进程资源采样（CPU/内存/线程/句柄）
 │   ├── platform.rs          # 平台窗口操作（Windows 置顶）
@@ -157,16 +158,22 @@ MQTTX_LIVE=1 cargo test -p mqttx-desktop --test engine_live -- --ignored
 3. Linux + Windows + macOS 三平台 release 构建（产物重命名为
    `mqttx-v<ver>-<target>-mqttx[.exe]` 并生成 `.sha256` 侧车；macOS 仅
    Apple Silicon）
-4. 打包 7z（单条目，内部文件名 = 裸二进制名）并创建 GitHub Release，上传
-   7z / 裸二进制 / `.sha256` 附件
+4. Windows 额外用 Inno Setup 编译安装包
+   `mqttx-v<ver>-x86_64-pc-windows-msvc-setup.exe`，同样生成 `.sha256` 侧车
+5. 打包 7z（单条目，内部文件名 = 裸二进制名）并创建 GitHub Release，上传
+   7z / 裸二进制 / Setup.exe / 各 `.sha256` 附件
 
-> **应用内 OTA 只认 Release 附件**，附件名必须匹配 `mqttx-v<ver>-<triple>-mqttx[.exe]`。
-> 7z 是 OTA 主通道；裸二进制供不识别 7z 的旧客户端（≤v1.0.3）升级。
+> **应用内 OTA 只认 Release 附件**：便携版与 macOS/Linux 的主通道附件名为
+> `mqttx-v<ver>-<triple>-mqttx[.exe].7z`（裸二进制供不识别 7z 的旧客户端 ≤v1.0.3
+> 升级）；Windows 已安装版只认
+> `mqttx-v<ver>-x86_64-pc-windows-msvc-setup.exe`。
+>
+> Setup.exe 不二次压缩：publish 打包 7z 时跳过 `*-setup.exe`，安装包按原样上传。
 >
 > macOS 产物未做签名/公证：浏览器下载后首次打开会被 Gatekeeper 拦截，需
 > `xattr -d com.apple.quarantine <binary>`；应用内 OTA 自更新不走浏览器，无此问题。
 >
-> GitHub 侧发布历史自 v1.0.0 起独立开始，不向其他渠道镜像。
+> GitHub 侧发布历史自 v1.0.0 起独立开始；GitHub 侧仅 Windows 资产会镜像到 Gitee（见下节）。
 
 ## OTA 更新源与镜像兜底
 
@@ -177,9 +184,17 @@ MQTTX_LIVE=1 cargo test -p mqttx-desktop --test engine_live -- --ignored
 - **下载链**：发现源优先，随后按命名约定依次尝试 Gitee、GitCode 的
   `/releases/download/<tag>/<asset>`；每通道最多 3 次、断点续传（Range），
   垃圾响应由强制 sha256 校验兜底。
+- **安装形态分派**：Windows 已安装版（按注册表卸载信息或 `unins000.exe` 识别）
+  只下载 Setup.exe，并以 `/VERYSILENT /RELAUNCH=1` 静默升级；便携版与
+  macOS/Linux 仍走 7z 自替换。已安装版找不到 Setup 资产时报
+  「没有当前平台（…）的产物」，不回退 7z / 裸二进制，避免绕过安装器的版本簿记
+  覆盖安装目录。
 - Gitee 镜像 Release 由 [.workflow/tag-build.yml](.workflow/tag-build.yml) 在
-  tag 推送时自动发布（需在 Gitee Go 参数设置里配置 `GITEE_TOKEN`）；
-  GitCode API 强制认证，只作为下载的最后兜底，不做发现源。
+  tag 推送时自动发布（需在 Gitee Go 参数设置里配置 `GITEE_TOKEN`）；Windows
+  资产由 [.github/workflows/release.yml](.github/workflows/release.yml) 的
+  `mirror-gitee` 作业镜像过去，需在 GitHub 仓库 Secrets 中配置 `GITEE_TOKEN`
+  （缺省时该作业自动跳过）。GitCode API 强制认证，只作为下载的最后兜底，
+  不做发现源。
 
 ## 验证与提交约定
 
@@ -202,6 +217,32 @@ MQTTX_LIVE=1 cargo test -p mqttx-desktop --test engine_live -- --ignored
 | Linux | `~/.local/share/MQTTX-GPUI` |
 
 刻意与官方 Electron MQTTX 的 `MQTTX/` 目录区分，互不影响。读取时容忍 UTF-8 BOM。
+
+## 安装与卸载（Windows）
+
+Windows 提供 Inno Setup 安装包（`mqttx-v<ver>-x86_64-pc-windows-msvc-setup.exe`）：
+
+- **安装**：以当前用户身份安装到 `%LOCALAPPDATA%\Programs\MQTTX-GPUI`，全程无需
+  管理员权限 / UAC；开始菜单新建 `MQTTX-GPUI` 文件夹，其中是 `MQTTX-GPUI.lnk`
+  （快捷方式名和文件夹名都不带版本号），「应用和功能」里显示为
+  `MQTTX-GPUI <版本>`（取 `Cargo.toml` 的版本）。
+  安装身份独立于官方 Electron MQTTX，二者可并存、互不覆盖；便携版与安装版共用
+  数据目录 `%APPDATA%\MQTTX-GPUI`，切换形态不丢连接与设置。
+- **迁移提示**：安装器只管理 `%LOCALAPPDATA%\Programs\MQTTX-GPUI` 下的文件。
+  此前从「下载」等目录直接运行便携版 exe 的用户需手动删除那个旧文件——它仍会
+  自我更新，且与安装版共用 `%APPDATA%\MQTTX-GPUI` 数据目录。
+- **升级**：安装版的 OTA 只经应用内下载新版 Setup.exe 静默覆盖安装（见上节）；
+  便携版仍为解压 7z 自替换。
+- **卸载**：从「应用和功能」卸载会移除程序文件、开始菜单快捷方式、卸载注册表项
+  与 OTA 残留（`updates/` 目录、`.last-update-check`），用户数据默认保留。
+  交互式卸载会询问是否同时删除数据；静默卸载可加 `/REMOVEDATA`
+  （如 `unins000.exe /VERYSILENT /REMOVEDATA`）彻底删除 `%APPDATA%\MQTTX-GPUI`。
+- **本地构建安装器**：需 Inno Setup >= 6.5；先
+  `cargo build --release -p mqttx-desktop`，再执行
+  `ISCC.exe /DMyAppVersion=<ver> /DBinaryPath=<mqttx.exe 绝对路径> /DSetupOutputDir=<输出目录> gpui-app\installer\mqttx.iss`。
+  `/DMyAppVersion` 要传**不带 `v` 前缀**的裸版本号（如 `1.2.6`，不是 tag `v1.2.6`）：
+  脚本的 `OutputBaseFilename` 自带 `mqttx-v` 前缀，多一个 `v` 会得到
+  `mqttx-vv1.2.6-...setup.exe`，客户端按约定名找不到该资产。
 
 ## 与 Tauri 版本的差异
 
