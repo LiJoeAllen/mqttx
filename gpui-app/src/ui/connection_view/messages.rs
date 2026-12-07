@@ -5,8 +5,9 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::{h_flex, notification::Notification, v_flex};
-use gpui_kit::{ClipboardItem, Context, IntoElement, SharedString, div, px};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{Context, IntoElement, SharedString, div, px};
 
 use crate::store::MessageExportFormat;
 
@@ -301,7 +302,27 @@ impl ConnectionView {
             })
             .unwrap_or(0);
         let matched_total = self.visible.borrow().len();
-        let body = list::render_list(self, cx);
+        let list = list::render_list(self, cx).into_any_element();
+        // 选中消息时右侧展开详情；未选中时列表占满宽度
+        let body = if let Some(record) = self.detail_record.clone() {
+            h_resizable(SharedString::from(format!("msg-split-{}", self.conn_id)))
+                .with_state(&self.split_state)
+                .child(
+                    resizable_panel()
+                        .size(px(600.))
+                        .size_range(px(360.)..px(1200.))
+                        .child(list),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(380.))
+                        .size_range(px(280.)..px(720.))
+                        .child(detail::render_detail(self, &record, cx)),
+                )
+                .into_any_element()
+        } else {
+            list
+        };
 
         // 收发统计（累计条数 + 最近 5 秒速率）；尚无消息时整段隐藏
         let stats_line = self
@@ -381,50 +402,12 @@ impl ConnectionView {
                 )
         });
 
-        // 暂停横幅：暂停期间消息照常入缓冲，这里给出可见状态与就地恢复入口
-        let paused_banner = self.paused.then(|| {
-            h_flex()
-                .gap_2()
-                .items_center()
-                .px_3()
-                .py_1()
-                .bg(cx.theme().warning.alpha(0.12))
-                .child(
-                    gpui_kit::component::Icon::new(IconName::Pause)
-                        .xsmall()
-                        .text_color(cx.theme().warning),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(cx.theme().warning)
-                        .child(i18n::tf(
-                            "msg.paused_banner",
-                            &[("n", &self.paused_incoming)],
-                        )),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("msg-resume-{}", self.conn_id)))
-                        .icon(IconName::Play)
-                        .label(i18n::t("common.resume"))
-                        .ghost()
-                        .xsmall()
-                        .accessibility_label(i18n::t("common.resume"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.paused = false;
-                            this.paused_incoming = 0;
-                            cx.notify();
-                        })),
-                )
-        });
 
         v_flex()
             .flex_1()
             .min_w(px(0.))
             .h_full()
             .bg(cx.theme().background)
-            .when_some(paused_banner, |v, banner| v.child(banner))
             .child(
                 h_flex()
                     .h_11()
@@ -467,6 +450,18 @@ impl ConnectionView {
                             // 计数显示过滤命中总数，不受渲染截断影响
                             .child(i18n::tf("msg.count", &[("n", &matched_total)])),
                     )
+                    .when(self.paused, |h| {
+                        h.child(
+                            div()
+                                .text_xs()
+                                .px_1p5()
+                                .text_color(cx.theme().warning)
+                                .child(i18n::tf(
+                                    "msg.paused_count",
+                                    &[("n", &self.paused_incoming)],
+                                )),
+                        )
+                    })
                     // 收发统计：累计条数 + 最近 5 秒速率（无消息时隐藏）
                     .when_some(stats_line, |h, line| {
                         h.child(
@@ -528,34 +523,32 @@ impl ConnectionView {
                             })
                     })
                     .child({
-                        // 暂停滚动：高频消息流下锁定当前画面以便阅读/展开，
-                        // 消息仍照常入环形缓冲，恢复后直接显示最新
-                        let paused = self.paused;
-                        Button::new(SharedString::from(format!("msg-pause-{}", self.conn_id)))
-                            .icon(if paused {
-                                IconName::Play
-                            } else {
+                        // 跟随最新：跟随中暂停进入硬冻结；未跟随（含向上滚动）
+                        // 恢复实时并滚到最新
+                        let following = !self.paused && self.scroller.read(cx).is_following_tail();
+                        Button::new(SharedString::from(format!("msg-follow-{}", self.conn_id)))
+                            .icon(if following {
                                 IconName::Pause
+                            } else {
+                                IconName::Play
                             })
                             .ghost()
                             .small()
-                            .when(paused, |b| b.selected(true))
-                            .tooltip(if paused {
-                                i18n::t("msg.resume_tooltip")
-                            } else {
+                            .when(!following, |b| b.selected(true))
+                            .tooltip(if following {
                                 i18n::t("msg.pause_tooltip")
-                            })
-                            .accessibility_label(if paused {
-                                i18n::t("common.resume")
                             } else {
+                                i18n::t("msg.resume_tooltip")
+                            })
+                            .accessibility_label(if following {
                                 i18n::t("common.pause")
+                            } else {
+                                i18n::t("common.resume")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.paused = !this.paused;
-                                if !this.paused {
-                                    this.paused_incoming = 0;
-                                }
-                                cx.notify();
+                                let following =
+                                    !this.paused && this.scroller.read(cx).is_following_tail();
+                                this.set_following(!following, cx);
                             }))
                     })
                     .child({

@@ -236,6 +236,7 @@
 "msg.log_title": "Connection Logs"
 "msg.no_logs": "No logs yet"
 "msg.no_match": "No matching messages"
+"msg.paused_count": "Paused · {n} new"
 "msg.pause_tooltip": "Pause message stream (messages keep arriving in background)"
 "msg.paused_banner": "Paused — {n} new messages received in background"
 "msg.payload": "Payload"

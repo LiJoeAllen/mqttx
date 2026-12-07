@@ -236,6 +236,7 @@
 "msg.log_title": "连接日志"
 "msg.no_logs": "暂无日志"
 "msg.no_match": "没有匹配的消息"
+"msg.paused_count": "已暂停 · {n} 条新消息"
 "msg.pause_tooltip": "暂停消息流滚动（消息仍在后台接收）"
 "msg.paused_banner": "已暂停滚动 · 后台已接收 {n} 条新消息"
 "msg.payload": "负载"
