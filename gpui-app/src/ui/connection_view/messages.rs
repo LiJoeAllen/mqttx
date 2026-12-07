@@ -19,6 +19,11 @@ use crate::ui::widgets::format_time;
 use super::*;
 use crate::ui::i18n;
 
+/// 可见列表渲染上限：默认缓冲 2000，超限时只保留最新 N 条。
+pub(super) const MAX_VISIBLE_MESSAGES: usize = 5000;
+
+mod snapshot;
+
 impl ConnectionView {
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.conn_id.clone();

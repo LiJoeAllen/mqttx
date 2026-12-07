@@ -231,6 +231,16 @@ impl MessageRing {
     pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, MqttRecord> {
         self.queue.iter()
     }
+
+    /// 队首（最旧）记录的 seq；空缓冲返回 None。可见列表据此判断头部驱逐。
+    pub fn first_seq(&self) -> Option<u64> {
+        self.queue.front().map(|r| r.seq)
+    }
+
+    /// 队尾（最新）记录的 seq；空缓冲返回 None。
+    pub fn last_seq(&self) -> Option<u64> {
+        self.queue.back().map(|r| r.seq)
+    }
 }
 
 /// 消息历史中单条 payload 的保留上限。超限截断，避免个别大报文
