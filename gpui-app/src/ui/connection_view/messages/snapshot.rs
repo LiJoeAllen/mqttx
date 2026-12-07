@@ -93,8 +93,13 @@ mod tests {
         ring.push(rec(1, "a/b", "Hello", Direction::Received), 10);
         ring.push(rec(2, "a/b", "world", Direction::Published), 10);
         ring.push(rec(3, "a/c", "hello", Direction::Received), 10);
-        let records =
-            build_visible(&ring, "hello", super::super::DirFilter::Received, Some("a/+"), 1);
+        let records = build_visible(
+            &ring,
+            "hello",
+            super::super::DirFilter::Received,
+            Some("a/+"),
+            1,
+        );
         assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![3]);
     }
 

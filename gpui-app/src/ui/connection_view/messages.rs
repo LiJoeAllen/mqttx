@@ -63,12 +63,7 @@ impl ConnectionView {
         self.scroller.update(cx, |s, cx| s.reset(len, cx));
         // 选中记录被过滤排除时清除；被环形缓冲驱逐不算（详情持有克隆）
         if let Some(record) = &self.detail_record
-            && !snapshot::record_matches(
-                record,
-                &query,
-                self.msg_dir,
-                self.sub_filter.as_deref(),
-            )
+            && !snapshot::record_matches(record, &query, self.msg_dir, self.sub_filter.as_deref())
         {
             self.clear_selection();
         }
@@ -126,12 +121,7 @@ impl ConnectionView {
 
     /// 选中一条消息：详情持有克隆并硬冻结列表，避免选中行被顶走。
     pub(super) fn select_message(&mut self, seq: u64, cx: &mut Context<Self>) {
-        let record = self
-            .visible
-            .borrow()
-            .iter()
-            .find(|r| r.seq == seq)
-            .cloned();
+        let record = self.visible.borrow().iter().find(|r| r.seq == seq).cloned();
         let Some(record) = record else {
             return;
         };
@@ -401,7 +391,6 @@ impl ConnectionView {
                     })),
                 )
         });
-
 
         v_flex()
             .flex_1()

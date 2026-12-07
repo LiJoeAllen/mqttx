@@ -2,9 +2,9 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::SharedString;
 use gpui_kit::WeakEntity;
+use gpui_kit::component::message_scroller::MessageScroller;
 
 use crate::model::{Direction, MqttRecord, Subscription};
 use crate::ui::widgets::format_time;
@@ -197,20 +197,15 @@ pub(super) fn render_row(
                 .child(format_time(record.timestamp, show_millis)),
         )
         .child(
-            div()
-                .w(px(16.))
-                .flex_none()
-                .flex()
-                .justify_center()
-                .child(
-                    gpui_kit::component::Icon::new(if received {
-                        IconName::ArrowDown
-                    } else {
-                        IconName::ArrowUp
-                    })
-                    .size_3()
-                    .text_color(accent),
-                ),
+            div().w(px(16.)).flex_none().flex().justify_center().child(
+                gpui_kit::component::Icon::new(if received {
+                    IconName::ArrowDown
+                } else {
+                    IconName::ArrowUp
+                })
+                .size_3()
+                .text_color(accent),
+            ),
         )
         .child(
             div()

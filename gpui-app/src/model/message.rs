@@ -149,8 +149,7 @@ pub fn compute_preview(payload: &str) -> String {
 /// 单次遍历：达到上限即停止，不再对全文做二次 chars 计数。
 fn flatten_and_truncate(text: &str) -> String {
     let mut out = String::new();
-    let mut chars = 0usize;
-    for c in text.chars() {
+    for (chars, c) in text.chars().enumerate() {
         if chars == PREVIEW_MAX_CHARS {
             out.push('…');
             break;
@@ -159,7 +158,6 @@ fn flatten_and_truncate(text: &str) -> String {
             '\n' | '\r' | '\t' => ' ',
             other => other,
         });
-        chars += 1;
     }
     out
 }
@@ -376,7 +374,11 @@ mod preview_tests {
     #[test]
     fn preview_caps_at_200_chars() {
         let out = compute_preview(&"x".repeat(500));
-        assert!(out.chars().count() <= 201, "超长负载应截断: {}", out.chars().count());
+        assert!(
+            out.chars().count() <= 201,
+            "超长负载应截断: {}",
+            out.chars().count()
+        );
         assert!(out.ends_with('…'));
     }
 

@@ -64,7 +64,8 @@ pub(super) fn render_detail(
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(topic.clone()));
-                    window.push_notification(Notification::success(i18n::t("msg.topic_copied")), cx);
+                    window
+                        .push_notification(Notification::success(i18n::t("msg.topic_copied")), cx);
                 }),
         )
         .child(
@@ -89,7 +90,14 @@ pub(super) fn render_detail(
     };
     let mut meta = h_flex().flex_wrap().gap_1().px_2().py_1();
     for (label, tone) in [
-        (direction_label.to_string(), if received { cx.theme().primary } else { cx.theme().success }),
+        (
+            direction_label.to_string(),
+            if received {
+                cx.theme().primary
+            } else {
+                cx.theme().success
+            },
+        ),
         (format!("QoS {}", record.qos), muted),
     ] {
         meta = meta.child(
@@ -137,29 +145,36 @@ pub(super) fn render_detail(
                 .bg(cx.theme().warning.alpha(0.15))
                 .text_xs()
                 .text_color(cx.theme().warning)
-                .child(i18n::tf("msg.truncated", &[("n", &(MAX_PAYLOAD_RETAIN / 1024))])),
+                .child(i18n::tf(
+                    "msg.truncated",
+                    &[("n", &(MAX_PAYLOAD_RETAIN / 1024))],
+                )),
         );
     }
 
     // ── 负载：格式切换 + 内容 + 复制 ──────────────────────────────────────
     let fmt = view.detail_format;
-    let detail_text =
-        format_payload_detail(&record.payload, record.raw_bytes.as_deref(), fmt);
+    let detail_text = format_payload_detail(&record.payload, record.raw_bytes.as_deref(), fmt);
     let fmt_group = ButtonGroup::new(SharedString::from(format!("detail-fmt-{seq}")))
         .compact()
         .children(
-            [DetailFormat::Auto, DetailFormat::Text, DetailFormat::Hex, DetailFormat::Base64]
-                .into_iter()
-                .map(|f| {
-                    Button::new(SharedString::from(format!(
-                        "detail-fmt-btn-{}-{}",
-                        seq,
-                        f.index()
-                    )))
-                    .label(i18n::t(f.label()))
-                    .small()
-                    .selected(f == fmt)
-                }),
+            [
+                DetailFormat::Auto,
+                DetailFormat::Text,
+                DetailFormat::Hex,
+                DetailFormat::Base64,
+            ]
+            .into_iter()
+            .map(|f| {
+                Button::new(SharedString::from(format!(
+                    "detail-fmt-btn-{}-{}",
+                    seq,
+                    f.index()
+                )))
+                .label(i18n::t(f.label()))
+                .small()
+                .selected(f == fmt)
+            }),
         )
         .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
             cx.stop_propagation();
@@ -187,8 +202,10 @@ pub(super) fn render_detail(
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.to_string()));
-                    window
-                        .push_notification(Notification::success(i18n::t("msg.payload_copied")), cx);
+                    window.push_notification(
+                        Notification::success(i18n::t("msg.payload_copied")),
+                        cx,
+                    );
                 }),
         )
         .child(
@@ -202,8 +219,10 @@ pub(super) fn render_detail(
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_detail.clone()));
-                    window
-                        .push_notification(Notification::success(i18n::t("msg.details_copied")), cx);
+                    window.push_notification(
+                        Notification::success(i18n::t("msg.details_copied")),
+                        cx,
+                    );
                 }),
         );
 
@@ -280,7 +299,10 @@ pub(super) fn render_detail(
                 .text_xs()
                 .child(SharedString::from(detail_text)),
         )
-        .when(!record.user_properties.is_empty() || has_v5_props(record), |v| v.child(props))
+        .when(
+            !record.user_properties.is_empty() || has_v5_props(record),
+            |v| v.child(props),
+        )
 }
 
 /// 是否携带任意 v5 扩展属性（用户属性之外）。
