@@ -3,6 +3,7 @@
 //! - [`check`] 检查最新版本与资产挑选（GitHub API → GitHub 页面 302 →
 //!   Gitee 列表 API → Gitee 页面 302，逐级兜底）
 //! - [`install`] 下载暂存（多通道重试+断点续传）、校验安装、同意标记与清理
+//! - [`mode`] 判定运行模式（安装版/便携版），决定资产挑选与安装分流
 //!
 //! 本模块只暴露版本比较/资产命名等纯工具与二级模块的公开 API。
 
@@ -10,12 +11,14 @@ use std::path::PathBuf;
 
 mod check;
 mod install;
+mod mode;
 
 pub use check::{check_and_download, check_latest, pick_assets};
 pub use install::{
     cleanup_old, clear_install_consent, discard_staged, download_and_stage,
     install_consent_matches, install_staged, load_staged, mark_install_consent,
 };
+pub use mode::install_mode;
 
 /// 主更新源（GitHub Releases；仓库公开，API 与附件下载均无需认证）。
 ///
