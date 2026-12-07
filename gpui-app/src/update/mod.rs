@@ -357,7 +357,8 @@ mod tests {
                 {"name": n_7z_sha, "size": 65, "browser_download_url": "https://x/bin.7z.sha256"}
             ]
         });
-        let (name, url, size, sha) = pick_assets(&rel).expect("应选中 7z");
+        let (name, url, size, sha) =
+            check::pick_assets_with_mode(&rel, InstallMode::Portable).expect("应选中 7z");
         assert!(name.ends_with(".7z"), "应优先 7z 压缩包，实际 {name}");
         assert_eq!(url, "https://x/bin.7z");
         assert_eq!(size, 9000000);
@@ -378,7 +379,8 @@ mod tests {
                 {"name": n_sha, "size": 65, "browser_download_url": "https://x/bin.sha256"}
             ]
         });
-        let (name, url, _size, sha) = pick_assets(&rel).expect("应回退裸二进制");
+        let (name, url, _size, sha) =
+            check::pick_assets_with_mode(&rel, InstallMode::Portable).expect("应回退裸二进制");
         assert!(name.ends_with(bin), "实际 {name}");
         assert_eq!(url, "https://x/bin");
         assert_eq!(sha.as_deref(), Some("https://x/bin.sha256"));
@@ -398,7 +400,10 @@ mod tests {
                  "browser_download_url": "https://x/dbg"}
             ]
         });
-        assert!(pick_assets(&rel).is_none(), "非约定命名的附件不应被选中");
+        assert!(
+            check::pick_assets_with_mode(&rel, InstallMode::Portable).is_none(),
+            "非约定命名的附件不应被选中"
+        );
     }
 
     #[test]
@@ -412,7 +417,7 @@ mod tests {
         });
         if cfg!(windows) {
             // 只有侧车、没有主体 → 不应选中侧车
-            assert!(pick_assets(&rel).is_none());
+            assert!(check::pick_assets_with_mode(&rel, InstallMode::Portable).is_none());
         }
     }
 }
