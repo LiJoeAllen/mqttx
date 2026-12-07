@@ -612,7 +612,7 @@ impl ConnectionView {
     }
 
     /// 收集当前过滤条件命中的全部消息（导出用）。
-    /// 与 render_messages 的过滤规则保持一致，但不受 300 条渲染上限约束。
+    /// 与 render_messages 的过滤规则保持一致，但不受可见列表上限约束。
     pub(super) fn collect_export_records(&self, cx: &App) -> Vec<MqttRecord> {
         let query = self.filter.read(cx).value().to_lowercase();
         let conn = self.conn_id.clone();
