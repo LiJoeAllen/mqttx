@@ -223,9 +223,14 @@ MQTTX_LIVE=1 cargo test -p mqttx-desktop --test engine_live -- --ignored
 Windows 提供 Inno Setup 安装包（`mqttx-v<ver>-x86_64-pc-windows-msvc-setup.exe`）：
 
 - **安装**：以当前用户身份安装到 `%LOCALAPPDATA%\Programs\MQTTX-GPUI`，全程无需
-  管理员权限 / UAC；开始菜单快捷方式与「应用和功能」中的名称均为 `MQTTX-GPUI`（带版本号）。
+  管理员权限 / UAC；开始菜单新建 `MQTTX-GPUI` 文件夹，其中是 `MQTTX-GPUI.lnk`
+  （快捷方式名和文件夹名都不带版本号），「应用和功能」里显示为
+  `MQTTX-GPUI <版本>`（取 `Cargo.toml` 的版本）。
   安装身份独立于官方 Electron MQTTX，二者可并存、互不覆盖；便携版与安装版共用
   数据目录 `%APPDATA%\MQTTX-GPUI`，切换形态不丢连接与设置。
+- **迁移提示**：安装器只管理 `%LOCALAPPDATA%\Programs\MQTTX-GPUI` 下的文件。
+  此前从「下载」等目录直接运行便携版 exe 的用户需手动删除那个旧文件——它仍会
+  自我更新，且与安装版共用 `%APPDATA%\MQTTX-GPUI` 数据目录。
 - **升级**：安装版的 OTA 只经应用内下载新版 Setup.exe 静默覆盖安装（见上节）；
   便携版仍为解压 7z 自替换。
 - **卸载**：从「应用和功能」卸载会移除程序文件、开始菜单快捷方式、卸载注册表项
@@ -235,6 +240,9 @@ Windows 提供 Inno Setup 安装包（`mqttx-v<ver>-x86_64-pc-windows-msvc-setup
 - **本地构建安装器**：需 Inno Setup >= 6.5；先
   `cargo build --release -p mqttx-desktop`，再执行
   `ISCC.exe /DMyAppVersion=<ver> /DBinaryPath=<mqttx.exe 绝对路径> /DSetupOutputDir=<输出目录> gpui-app\installer\mqttx.iss`。
+  `/DMyAppVersion` 要传**不带 `v` 前缀**的裸版本号（如 `1.2.6`，不是 tag `v1.2.6`）：
+  脚本的 `OutputBaseFilename` 自带 `mqttx-v` 前缀，多一个 `v` 会得到
+  `mqttx-vv1.2.6-...setup.exe`，客户端按约定名找不到该资产。
 
 ## 与 Tauri 版本的差异
 
