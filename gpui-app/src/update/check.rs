@@ -127,6 +127,7 @@ fn check_latest_via_api() -> Result<Option<UpdateInfo>, String> {
             &[("tag", &tag), ("triple", &platform_triple())],
         ));
     };
+    let kind = kind_from_asset_name(&name);
     Ok(Some(UpdateInfo {
         version: tag.trim_start_matches('v').to_string(),
         notes: rel
@@ -135,6 +136,7 @@ fn check_latest_via_api() -> Result<Option<UpdateInfo>, String> {
             .unwrap_or_default()
             .to_string(),
         asset_name: name,
+        kind,
         asset_url: url,
         sha256_url: sha,
         size,
@@ -177,6 +179,7 @@ fn check_latest_via_gitee_api() -> Result<Option<UpdateInfo>, String> {
             &[("tag", &tag), ("triple", &platform_triple())],
         ));
     };
+    let kind = kind_from_asset_name(&name);
     Ok(Some(UpdateInfo {
         version: tag.trim_start_matches('v').to_string(),
         notes: first
@@ -185,6 +188,7 @@ fn check_latest_via_gitee_api() -> Result<Option<UpdateInfo>, String> {
             .unwrap_or_default()
             .to_string(),
         asset_name: name,
+        kind,
         asset_url: url,
         sha256_url: sha,
         // Gitee 列表 JSON 的 assets 不带 size 字段，unwrap_or(0) → 进度未知、大小对账跳过
@@ -230,6 +234,7 @@ fn update_info_from_tag(tag: &str, source: SourceKind, page: &str) -> UpdateInfo
         version: version.to_string(),
         notes: String::new(),
         asset_name: asset.clone(),
+        kind: kind_from_asset_name(&asset),
         asset_url: format!("{page}/download/{tag}/{asset}"),
         sha256_url: Some(format!("{page}/download/{tag}/{asset}.sha256")),
         size: 0,

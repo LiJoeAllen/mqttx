@@ -123,10 +123,13 @@ pub fn download_and_stage(
     }
     // 记录最终二进制的哈希：安装同意标记与安装前复核都绑定它
     let sha256 = file_sha256(&staged_path)?;
+    // 两条现行路径暂存的最终产物都是裸二进制：7z 分支解压出二进制、
+    // 非 7z 分支改名裸二进制。Setup 安装包的下载路径由后续任务接入。
     Ok(StagedUpdate {
         version: info.version.clone(),
         path: staged_path,
         sha256,
+        kind: AssetKind::RawBinary,
     })
 }
 
@@ -462,7 +465,7 @@ pub fn load_staged() -> Option<StagedUpdate> {
         }
         let name = e.file_name();
         let name = name.to_string_lossy().to_string();
-        let Some(version) = parse_staged_name(&name) else {
+        let Some((version, kind)) = parse_staged_name(&name) else {
             continue;
         };
         if !is_newer(&version, current_version()) {
@@ -477,6 +480,7 @@ pub fn load_staged() -> Option<StagedUpdate> {
                 version,
                 path: e.path(),
                 sha256,
+                kind,
             });
         }
     }
@@ -672,10 +676,13 @@ mod tests {
     }
 
     fn info_with_asset_url(asset_url: &str) -> UpdateInfo {
+        let asset_name = asset_name_for("1.2.2");
+        let kind = kind_from_asset_name(&asset_name);
         UpdateInfo {
             version: "1.2.2".to_string(),
             notes: String::new(),
-            asset_name: asset_name_for("1.2.2"),
+            asset_name,
+            kind,
             asset_url: asset_url.to_string(),
             sha256_url: None,
             size: 0,
