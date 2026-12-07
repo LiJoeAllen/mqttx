@@ -480,6 +480,8 @@ fn kind_allowed(kind: AssetKind, mode: InstallMode) -> bool {
 
 /// 从候选中选出当前模式下可装、且比 `current` 新的最新版本（readdir 顺序
 /// 不保证有序）。类型不符或未比当前新的候选一律剔除，无可选返回 None。
+/// 版本相同的平局保留先见者：命名约定保证 (版本, 类型) 只对应一个确定文件名，
+/// 实际不会出现真正的平局。
 fn select_staged(
     cands: Vec<(String, AssetKind, PathBuf)>,
     current: &str,
@@ -534,8 +536,8 @@ pub fn load_staged() -> Option<StagedUpdate> {
 /// 启动时清理过期的暂存文件（版本 ≤ 当前运行版本）。
 ///
 /// 典型残留：安装版静默安装成功后，Setup.exe 仍躺在暂存目录——新版本首启时
-/// 它已是"过期档"，不清掉会一直占着几十 MB。解析不出命名约定的文件
-/// （`.tmp` 中间产物、`.sha256` 侧车等）不归这里管，仍由 [`cleanup_old`] 处理。
+/// 它已是"过期档"，不清掉会一直占着几十 MB。解析不出命名约定的文件不归这里管；
+/// 其中 `.tmp` 中间产物由 [`cleanup_old`] 清理。
 pub fn remove_obsolete_staged() {
     let Ok(dir) = stage_dir() else {
         return;
@@ -554,8 +556,26 @@ pub fn remove_obsolete_staged() {
     }
 }
 
-/// 安装暂存的更新：替换自身并拉起新进程（旧文件改名 `.old`，
-/// 新进程启动时由 [`cleanup_old`] 清理）。成功后调用方应退出当前进程。
+/// Setup.exe（Inno Setup）的静默安装参数：完全静默、不弹确认框、安装完不重启
+/// 系统；`/RELAUNCH=1` 交由安装器脚本在装完后重启应用，`/LOG` 把安装过程落盘
+/// 便于排障。含空格的路径由 std `Command` 统一加引号，这里不得自带引号。
+fn installer_args(log_path: &Path) -> Vec<String> {
+    vec![
+        "/VERYSILENT".to_string(),
+        "/SUPPRESSMSGBOXES".to_string(),
+        "/NORESTART".to_string(),
+        "/RELAUNCH=1".to_string(),
+        format!("/LOG={}", log_path.display()),
+    ]
+}
+
+/// 安装暂存的更新。成功后调用方应退出当前进程。
+///
+/// - 安装版（`kind == Installer`）：拉起暂存的 Setup.exe 静默安装（参数见
+///   [`installer_args`]），由安装器负责关闭本进程（Restart Manager）、替换
+///   文件并重启应用，本进程随调用方 exit 退出即可；
+/// - 便携版：自替换——旧文件改名 `.old`，新文件顶替原位并拉起新进程
+///   （新进程启动时由 [`cleanup_old`] 清理备份）。
 pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
     // 安装前复核：从"下载校验通过"到"下次启动安装"之间，暂存文件可能被替换或损坏
     let actual = file_sha256(&staged.path)?;
@@ -574,6 +594,27 @@ pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
 
     // 安装互斥：两个实例同时安装会互删暂存包、争抢同一个 .old
     let lock = InstallLock::acquire()?;
+
+    // 安装版：拉起暂存的 Setup.exe 静默安装，由安装器负责关闭本进程、替换
+    // 文件并重启（Restart Manager 处理运行中的实例）。绝不能走下面的自替换
+    // ——那会绕开 Setup，破坏安装目录与卸载信息的一致性。
+    if staged.kind == AssetKind::Installer {
+        return match std::process::Command::new(&staged.path)
+            .args(installer_args(&stage_dir()?.join("setup.log")))
+            .spawn()
+        {
+            Ok(_) => {
+                clear_install_consent();
+                // 显式释放：调用方随后就 exit，Drop 不保证执行，残留锁会让下次安装被误判为并发
+                drop(lock);
+                Ok(())
+            }
+            Err(e) => Err(crate::ui::i18n::tf(
+                "update.err_spawn_installer",
+                &[("e", &e)],
+            )),
+        };
+    }
 
     // 旧残留先清掉，避免改名失败
     let _ = std::fs::remove_file(&old);
@@ -811,6 +852,24 @@ mod tests {
         info.kind = AssetKind::Installer;
         // stage_final_name 对三类资产统一返回附件名
         assert_eq!(stage_final_name(&info), info.asset_name);
+    }
+
+    /// 安装版静默升级的参数契约：固定四个静默/重启开关 + `/LOG` 落盘日志。
+    /// 参数串是安装器行为的关键约定，逐字节锁定（含空格路径不加自有引号，
+    /// 引号由 std Command 统一处理）。
+    #[test]
+    fn installer_args_pin_silent_contract() {
+        let args = installer_args(Path::new(r"C:\a b\setup.log"));
+        assert_eq!(
+            &args[..4],
+            &[
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/RELAUNCH=1"
+            ]
+        );
+        assert_eq!(args.last().unwrap(), r"/LOG=C:\a b\setup.log");
     }
 
     // setup 暂存名只在 Windows 产生/解析（见 parse_staged_name 的 cfg! 门控）

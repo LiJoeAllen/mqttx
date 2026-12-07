@@ -31,13 +31,14 @@ fn main() {
     // 资源监控的运行时长基准
     mqttx_desktop::sysmon::init();
     // OTA 收尾：清理遗留文件；若暂存区有待安装的新版本且用户已同意
-    // （「下次启动安装」），在进入 UI 前完成自替换并重启。
+    // （「下次启动安装」），在进入 UI 前完成安装。安装版把暂存的 Setup.exe
+    // 交给静默安装器（安装器负责替换并重启）；便携版保持自替换重启。
     update::cleanup_old();
     if let Some(staged) = update::load_staged() {
         if update::install_consent_matches(&staged) {
             match update::install_staged(&staged) {
                 Ok(()) => {
-                    // 新进程已拉起，当前进程立即退出
+                    // 安装器/新进程已拉起，当前进程立即退出
                     std::process::exit(0);
                 }
                 Err(_) => {
