@@ -25,6 +25,150 @@ pub(super) const MAX_VISIBLE_MESSAGES: usize = 5000;
 mod snapshot;
 
 impl ConnectionView {
+    // ── 可见列表 / 跟随 / 选中 ────────────────────────────────────────────────
+
+    /// 全量重建可见列表：仅在过滤变化、暂停恢复、初始打开时调用。
+    /// 增量接收走 [`Self::on_message`]，避免高频流下每条消息全量扫描。
+    pub(super) fn rebuild_visible(&mut self, cx: &mut Context<Self>) {
+        let query = self.filter.read(cx).value().to_lowercase();
+        let key = VisibleKey {
+            query: query.clone(),
+            dir: self.msg_dir,
+            sub_filter: self.sub_filter.clone(),
+        };
+        if self.visible_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.visible_key = Some(key);
+        let conn = self.conn_id.clone();
+        let records = self
+            .with_app(cx, |app| {
+                app.messages
+                    .get(conn.as_str())
+                    .map_or_else(Vec::new, |ring| {
+                        snapshot::build_visible(
+                            ring,
+                            &query,
+                            self.msg_dir,
+                            self.sub_filter.as_deref(),
+                            MAX_VISIBLE_MESSAGES,
+                        )
+                    })
+            })
+            .unwrap_or_default();
+        let len = records.len();
+        *self.visible.borrow_mut() = records.into();
+        self.scroller.update(cx, |s, cx| s.reset(len, cx));
+        // 选中记录被过滤排除时清除；被环形缓冲驱逐不算（详情持有克隆）
+        if let Some(record) = &self.detail_record
+            && !snapshot::record_matches(
+                record,
+                &query,
+                self.msg_dir,
+                self.sub_filter.as_deref(),
+            )
+        {
+            self.clear_selection();
+        }
+    }
+
+    /// 新消息到达：未跟随时增量追加/驱逐；硬冻结时只累加计数并重绘工具条。
+    pub(crate) fn on_message(&mut self, cx: &mut Context<Self>) {
+        if self.paused {
+            self.paused_incoming += 1;
+            cx.notify();
+            return;
+        }
+        let query = self.filter.read(cx).value().to_lowercase();
+        let dir = self.msg_dir;
+        let sub_filter = self.sub_filter.clone();
+        let conn = self.conn_id.clone();
+        let (last, first_seq) = self
+            .with_app(cx, |app| {
+                let ring = app.messages.get(conn.as_str())?;
+                Some((ring.iter().next_back().cloned(), ring.first_seq()))
+            })
+            .flatten()
+            .unwrap_or((None, None));
+        let mut removed = 0usize;
+        let mut appended = false;
+        if let Some(record) = last {
+            let mut v = self.visible.borrow_mut();
+            if snapshot::record_matches(&record, &query, dir, sub_filter.as_deref()) {
+                v.push_back(record);
+                appended = true;
+                if v.len() > MAX_VISIBLE_MESSAGES {
+                    v.pop_front();
+                    removed += 1;
+                }
+            }
+            // 环形缓冲驱逐：把可见列表头部已被淘汰的记录同步移除
+            let cutoff = first_seq.unwrap_or(u64::MAX);
+            while v.front().is_some_and(|r| r.seq < cutoff) {
+                v.pop_front();
+                removed += 1;
+            }
+        }
+        if removed > 0 || appended {
+            self.scroller.update(cx, |s, cx| {
+                if removed > 0 {
+                    s.splice(0..removed, 0, cx);
+                }
+                if appended {
+                    s.append(1, cx);
+                }
+            });
+            cx.notify();
+        }
+    }
+
+    /// 选中一条消息：详情持有克隆并硬冻结列表，避免选中行被顶走。
+    pub(super) fn select_message(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let record = self
+            .visible
+            .borrow()
+            .iter()
+            .find(|r| r.seq == seq)
+            .cloned();
+        let Some(record) = record else {
+            return;
+        };
+        self.selected = Some(seq);
+        self.detail_record = Some(record);
+        self.detail_owner = Some(seq);
+        self.detail_format = DetailFormat::Auto;
+        self.paused = true;
+        cx.notify();
+    }
+
+    /// 清除选中并收起详情（不改变跟随状态，由调用方决定是否恢复）。
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.detail_record = None;
+    }
+
+    /// 切换「跟随最新」：开启恢复实时并滚到最新；关闭进入硬冻结。
+    pub(super) fn set_following(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.paused = false;
+            self.paused_incoming = 0;
+            self.rebuild_visible(cx);
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        } else {
+            self.paused = true;
+        }
+        cx.notify();
+    }
+
+    /// 过滤变化（搜索输入 / 方向 / 订阅过滤）：取消暂停并回到最新。
+    pub(super) fn on_filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.paused = false;
+        self.paused_incoming = 0;
+        self.rebuild_visible(cx);
+        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        cx.notify();
+    }
+
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.conn_id.clone();
         let (name, status, is_v5, error) = self
@@ -155,7 +299,8 @@ impl ConnectionView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let seq = record.seq;
-        let expanded = self.expanded == Some(seq);
+        // 行内展开已移除：详情在右侧面板（messages/detail.rs）。
+        let expanded = false;
         let received = matches!(record.direction, Direction::Received);
         let accent = if received {
             cx.theme().primary
@@ -461,17 +606,7 @@ impl ConnectionView {
             )
             .child(body)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.expanded == Some(seq) {
-                    this.expanded = None;
-                } else {
-                    // 切换到另一条消息时格式回到 Auto，单条内折叠/展开仍记忆选择
-                    if this.detail_owner != Some(seq) {
-                        this.detail_format = DetailFormat::Auto;
-                        this.detail_owner = Some(seq);
-                    }
-                    this.expanded = Some(seq);
-                }
-                cx.notify();
+                this.select_message(seq, cx);
             }))
     }
 
@@ -866,7 +1001,7 @@ impl ConnectionView {
                                         )
                                         .on_ok(move |_, _, cx| {
                                             weak.update(cx, |view, cx| {
-                                                view.expanded = None;
+                                                view.clear_selection();
                                                 view.detail_owner = None;
                                                 view.detail_format = DetailFormat::Auto;
                                                 if let Some(app) = view.app.upgrade() {
@@ -875,7 +1010,8 @@ impl ConnectionView {
                                                         cx.notify();
                                                     });
                                                 }
-                                                cx.notify();
+                                                // 清空后恢复跟随：直接显示最新
+                                                view.set_following(true, cx);
                                             })
                                             .ok();
                                             true

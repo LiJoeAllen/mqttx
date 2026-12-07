@@ -5,11 +5,16 @@
 //! - [`publish`] 发布表单/预设的操作与渲染
 //! - [`vars`] 模板变量面板
 //! - [`util`] topic 匹配、格式化等纯函数
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::message_scroller::MessageScrollerState;
+use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -24,7 +29,7 @@ use gpui_kit::{
     Subscription as InputSubscription, Window, px,
 };
 
-use crate::model::ConnectionConfig;
+use crate::model::{ConnectionConfig, MqttRecord};
 use crate::mqtt::MqttEngine;
 use crate::ui::app::MqttXApp;
 use crate::ui::i18n;
@@ -144,6 +149,14 @@ impl DetailFormat {
     }
 }
 
+/// 可见列表的过滤键：变化时才全量重建（增量接收走 `record_matches`）。
+#[derive(PartialEq)]
+struct VisibleKey {
+    query: String,
+    dir: DirFilter,
+    sub_filter: Option<String>,
+}
+
 pub struct ConnectionView {
     conn_id: String,
     app: gpui_kit::WeakEntity<MqttXApp>,
@@ -180,20 +193,33 @@ pub struct ConnectionView {
     // 过滤与面板
     filter: Entity<InputState>,
     panel: Panel,
-    expanded: Option<u64>,
+    /// 当前选中的消息 seq（右侧详情）
+    selected: Option<u64>,
+    /// 详情面板持有的消息克隆：不随环形缓冲驱逐而消失
+    detail_record: Option<MqttRecord>,
     /// 当前 detail_format 归属的消息：切换到另一条消息时据此重置格式，
     /// 同一条内折叠/展开则保留用户选择
     detail_owner: Option<u64>,
     msg_dir: DirFilter,
     detail_format: DetailFormat,
-    /// 消息流暂停滚动：消息照常入环形缓冲，仅不再触发本视图重绘
+    /// 跟随最新（false = 硬冻结：不追加可见列表，仅累加 paused_incoming）
     paused: bool,
-    /// 暂停滚动期间后台到达的新消息数（恢复时清零，横幅展示用）
+    /// 未跟随期间到达的新消息数（恢复时清零，工具条展示用）
     paused_incoming: u64,
     /// 订阅面板抽屉收起状态（会话内有效）
     subs_collapsed: bool,
     /// 底部发布栏抽屉收起状态（会话内有效）
     publish_collapsed: bool,
+    /// 可见消息列表（旧 → 新，最多 MAX_VISIBLE_MESSAGES 条）
+    visible: Rc<RefCell<VecDeque<MqttRecord>>>,
+    /// 可见列表对应的过滤键；变化时全量重建
+    visible_key: Option<VisibleKey>,
+    /// 消息列表虚拟滚动状态（tail follow / 回到最新）
+    scroller: Entity<MessageScrollerState>,
+    /// 消息列表 + 详情的分栏状态（会话内保留拖拽宽度）
+    split_state: Entity<ResizableState>,
+    /// 搜索框输入订阅（变化即取消暂停并重建可见列表）
+    _filter_sub: InputSubscription,
 
     // 预设
     preset_name: Entity<InputState>,
@@ -237,11 +263,21 @@ impl ConnectionView {
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("pub.correlation_ph")));
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("msg.filter_placeholder")));
+        // 搜索框输入变化 → 取消暂停并重建可见列表（Esc 清空走 set_value，
+        // 不发 Change，由调用处显式触发 on_filter_changed）
+        let _filter_sub = cx.subscribe(&filter, |this, _, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Change) {
+                return;
+            }
+            this.on_filter_changed(cx);
+        });
         let user_props = cx.new(|cx| KvEditor::new("pub", &[], false, window, cx));
         let preset_name =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("pub.preset_name_hint")));
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let split_state = cx.new(|_| ResizableState::default());
 
-        Self {
+        let mut this = Self {
             conn_id,
             app,
             engine,
@@ -268,7 +304,8 @@ impl ConnectionView {
             show_props: false,
             filter,
             panel: Panel::Messages,
-            expanded: None,
+            selected: None,
+            detail_record: None,
             detail_owner: None,
             msg_dir: DirFilter::All,
             detail_format: DetailFormat::Auto,
@@ -276,10 +313,20 @@ impl ConnectionView {
             paused_incoming: 0,
             subs_collapsed: false,
             publish_collapsed: false,
+            visible: Rc::new(RefCell::new(VecDeque::new())),
+            visible_key: None,
+            scroller,
+            split_state,
+            _filter_sub,
             preset_name,
             show_vars: true,
             var_rows: Vec::new(),
-        }
+        };
+        // 打开页签时可能已有历史消息：立即构建可见列表并对齐滚动器条数
+        this.rebuild_visible(cx);
+        let len = this.visible.borrow().len();
+        this.scroller.update(cx, |s, cx| s.reset(len, cx));
+        this
     }
 
     fn with_app<R>(&self, cx: &App, f: impl FnOnce(&MqttXApp) -> R) -> Option<R> {
@@ -298,14 +345,9 @@ impl ConnectionView {
         self.config(cx).map(|c| c.protocol.is_v5()).unwrap_or(true)
     }
 
-    /// 消息流是否处于暂停滚动状态（引擎事件泵据此决定是否刷新本视图）。
+    /// 消息面板是否处于「未跟随」（硬冻结）。语义见 messages.rs 的跟随说明。
     pub fn is_paused(&self) -> bool {
         self.paused
-    }
-
-    /// 暂停滚动期间收到新消息：由事件泵调用，计数供暂停横幅展示。
-    pub fn bump_paused_incoming(&mut self) {
-        self.paused_incoming += 1;
     }
 
     /// 当前是否处于日志面板（引擎日志事件据此决定是否刷新本视图）。
