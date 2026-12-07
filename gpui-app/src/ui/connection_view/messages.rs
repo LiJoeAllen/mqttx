@@ -70,7 +70,13 @@ impl ConnectionView {
     }
 
     /// 新消息到达：未跟随时增量追加/驱逐；硬冻结时只累加计数并重绘工具条。
-    pub(crate) fn on_message(&mut self, cx: &mut Context<Self>) {
+    /// `last` / `first_seq` 由事件泵传入（本视图不能在 App update 内读 App）。
+    pub(crate) fn on_message(
+        &mut self,
+        last: Option<MqttRecord>,
+        first_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         if self.paused {
             self.paused_incoming += 1;
             cx.notify();
@@ -79,14 +85,6 @@ impl ConnectionView {
         let query = self.filter.read(cx).value().to_lowercase();
         let dir = self.msg_dir;
         let sub_filter = self.sub_filter.clone();
-        let conn = self.conn_id.clone();
-        let (last, first_seq) = self
-            .with_app(cx, |app| {
-                let ring = app.messages.get(conn.as_str())?;
-                Some((ring.iter().next_back().cloned(), ring.first_seq()))
-            })
-            .flatten()
-            .unwrap_or((None, None));
         let mut removed = 0usize;
         let mut appended = false;
         if let Some(record) = last {
@@ -283,7 +281,14 @@ impl ConnectionView {
             )
     }
 
-    pub(super) fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_messages(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 初始重建：页签创建发生在 MqttXApp update 内，不能在 new 里读 App，
+        // 这里补一次（visible_key 为 None 即尚未构建过）。
+        if self.visible_key.is_none() {
+            self.rebuild_visible(cx);
+            let len = self.visible.borrow().len();
+            self.scroller.update(cx, |s, cx| s.reset(len, cx));
+        }
         let conn = self.conn_id.clone();
         let dir = self.msg_dir;
         let total = self

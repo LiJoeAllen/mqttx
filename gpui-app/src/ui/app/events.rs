@@ -220,11 +220,19 @@ impl MqttXApp {
 
     /// 消息到达后刷新对应工作区：跟随中增量追加可见列表；硬冻结只累加
     /// 计数并重绘工具条（列表保持冻结，消息仍照常入环形缓冲）。
+    /// 不能在 view 内读 App——本调用发生在 MqttXApp 的 update 闭包内，
+    /// 因此由这里取出视图需要的最后一条记录与队首 seq 再传入。
     fn notify_message_view(&self, connection_id: &str, cx: &mut Context<Self>) {
         let Some(view) = self.views.get(connection_id) else {
             return;
         };
-        view.update(cx, |v, cx| v.on_message(cx));
+        let (last, first_seq) = self
+            .messages
+            .get(connection_id)
+            .map_or((None, None), |ring| {
+                (ring.iter().next_back().cloned(), ring.first_seq())
+            });
+        view.update(cx, |v, cx| v.on_message(last, first_seq, cx));
     }
 
     fn next_seq(&mut self) -> u64 {

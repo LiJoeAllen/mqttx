@@ -276,7 +276,7 @@ impl ConnectionView {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let split_state = cx.new(|_| ResizableState::default());
 
-        let mut this = Self {
+        let this = Self {
             conn_id,
             app,
             engine,
@@ -321,10 +321,8 @@ impl ConnectionView {
             show_vars: true,
             var_rows: Vec::new(),
         };
-        // 打开页签时可能已有历史消息：立即构建可见列表并对齐滚动器条数
-        this.rebuild_visible(cx);
-        let len = this.visible.borrow().len();
-        this.scroller.update(cx, |s, cx| s.reset(len, cx));
+        // 注意：此处不能读取 App——页签创建发生在 MqttXApp 的 update 闭包内，
+        // 读取会 panic。初始重建延迟到首次渲染（见 render_messages）。
         this
     }
 
