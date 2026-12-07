@@ -104,7 +104,7 @@ fn paint_ring(
     ));
 }
 
-fn line_path(a: Point<Pixels>, b: Point<Pixels>, width: Pixels) -> Option<gpui_kit::Path<Pixels>> {
+fn line_path(a: Point<Pixels>, b: Point<Pixels>, width: Pixels) -> Option<gpui_kit::Path> {
     let mut pb = PathBuilder::stroke(width);
     pb.move_to(a);
     pb.line_to(b);

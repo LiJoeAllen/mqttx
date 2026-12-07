@@ -11,7 +11,7 @@ name = "mqttx"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.10"
+gpui-kit = "0.13"
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

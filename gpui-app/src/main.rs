@@ -133,10 +133,16 @@ fn main() {
                 ..TitleBar::window_options()
             };
 
-            // 0.7 起 gpui_kit::open_window 自动挂载 Root（承载 dialog/sheet/notification 层）
-            gpui_kit::open_window(options, cx, |window, cx| {
+            // 0.7 起 gpui_kit::open_window 自动挂载 Root（承载 dialog/sheet/notification 层）；
+            // 0.13 起返回 Task，需 detach 才会执行，失败在任务里记录而不是 panic。
+            let open = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| ui::app::MqttXApp::new(window, cx))
+            });
+            cx.spawn(async move |_| {
+                if let Err(e) = open.await {
+                    eprintln!("[app] 打开主窗口失败: {e:?}");
+                }
             })
-            .expect("Failed to open window");
+            .detach();
         });
 }
