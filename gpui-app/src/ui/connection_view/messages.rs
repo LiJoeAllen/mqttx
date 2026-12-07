@@ -479,7 +479,7 @@ impl ConnectionView {
                                 .px_1p5()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(i18n::tf(
-                                    "msg.latest_only",
+                                    "msg.list_truncated",
                                     &[("n", &MAX_VISIBLE_MESSAGES)],
                                 )),
                         )
