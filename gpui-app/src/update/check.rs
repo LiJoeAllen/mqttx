@@ -444,6 +444,41 @@ mod tests {
         assert!(pick_assets_with_mode(&rel, InstallMode::Installed).is_none());
     }
 
+    /// 安装版正例：Release 同时带 Setup / 7z / 裸 exe 时只选 Setup，
+    /// 并带回它的 `.sha256` 侧车与大小；同平台的兄弟资产一概忽略。
+    /// 这是 OTA 正常升级路径的地基——选错就等于安装版退回自替换。
+    #[test]
+    fn pick_assets_installed_selects_setup_with_sidecar() {
+        let setup = setup_name_for("1.0.1");
+        let setup_sha = format!("{setup}.sha256");
+        let bin = binary_name_for("1.0.1");
+        // 兄弟资产按同一 triple 构造，确保它们真会被便携逻辑选中，
+        // 从而证明被忽略是模式过滤而非命名不匹配
+        let sevenz = asset_name_for("1.0.1");
+        let rel: serde_json::Value = serde_json::json!({
+            "tag_name": "v1.0.1",
+            "assets": [
+                {"name": sevenz, "size": 9_000_000,
+                 "browser_download_url": "https://x/portable.7z"},
+                {"name": bin, "size": 19_000_000,
+                 "browser_download_url": "https://x/portable.exe"},
+                {"name": setup, "size": 12_345_678,
+                 "browser_download_url": "https://x/download/setup"},
+                {"name": setup_sha, "size": 65,
+                 "browser_download_url": "https://x/download/setup.sha256"}
+            ]
+        });
+        let (name, url, size, sha) =
+            pick_assets_with_mode(&rel, InstallMode::Installed).expect("安装版应选中 Setup");
+        assert_eq!(name, setup_name_for("1.0.1"));
+        assert_eq!(url, "https://x/download/setup");
+        assert_eq!(size, 12_345_678);
+        assert_eq!(sha.as_deref(), Some("https://x/download/setup.sha256"));
+        assert!(!name.ends_with(".sha256"));
+        assert_ne!(name, asset_name_for("1.0.1"), "不得选中同平台的 7z");
+        assert_ne!(name, binary_name_for("1.0.1"), "不得选中同平台的裸二进制");
+    }
+
     /// 便携版永不选中 Setup 安装包：两轮匹配的命名约定不含 `-setup.exe`。
     #[test]
     fn pick_assets_portable_never_setup() {

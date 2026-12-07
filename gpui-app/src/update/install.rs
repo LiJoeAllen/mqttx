@@ -538,6 +538,9 @@ pub fn load_staged() -> Option<StagedUpdate> {
 /// 典型残留：安装版静默安装成功后，Setup.exe 仍躺在暂存目录——新版本首启时
 /// 它已是"过期档"，不清掉会一直占着几十 MB。解析不出命名约定的文件不归这里管；
 /// 其中 `.tmp` 中间产物由 [`cleanup_old`] 清理。
+///
+/// 安装器的 `/LOG` 日志（`setup.log`）同样属于 OTA 残留：卸载器会删它，但暂存
+/// 目录不该一直留着，这里顺手做一次 best-effort 清理。
 pub fn remove_obsolete_staged() {
     let Ok(dir) = stage_dir() else {
         return;
@@ -554,6 +557,8 @@ pub fn remove_obsolete_staged() {
             let _ = std::fs::remove_file(e.path());
         }
     }
+    // setup.log 是静默安装器的日志，属 OTA 残留；删不掉（如仍被安装器占用）忽略
+    let _ = std::fs::remove_file(dir.join("setup.log"));
 }
 
 /// Setup.exe（Inno Setup）的静默安装参数：完全静默、不弹确认框、安装完不重启
@@ -586,12 +591,6 @@ pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
         ));
     }
 
-    let cur = std::env::current_exe()
-        .map_err(|e| crate::ui::i18n::tf("update.err_locate_self", &[("e", &e)]))?;
-    let mut old_name = cur.clone().into_os_string();
-    old_name.push(".old");
-    let old = PathBuf::from(old_name);
-
     // 安装互斥：两个实例同时安装会互删暂存包、争抢同一个 .old
     let lock = InstallLock::acquire()?;
 
@@ -615,6 +614,15 @@ pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
             )),
         };
     }
+
+    // 便携版自替换：旧文件改名 `.old`，新文件顶替原位并拉起新进程。
+    // 定位自身只在便携路径上做——安装版由 Setup 接管，`current_exe()` 失败
+    // （例如被移动/权限异常）不该阻止静默升级。
+    let cur = std::env::current_exe()
+        .map_err(|e| crate::ui::i18n::tf("update.err_locate_self", &[("e", &e)]))?;
+    let mut old_name = cur.clone().into_os_string();
+    old_name.push(".old");
+    let old = PathBuf::from(old_name);
 
     // 旧残留先清掉，避免改名失败
     let _ = std::fs::remove_file(&old);
@@ -845,13 +853,20 @@ mod tests {
         assert!(urls.iter().all(|u| u.ends_with(".sha256")));
     }
 
+    /// 安装包的暂存名必须能按命名约定回读：`stage_final_name` 的产物喂给
+    /// `parse_staged_name` 后应还原出同一 (版本, 类型)——两端约定漂移会让
+    /// 安装版下载完的 Setup.exe 在下次启动时扫不到，静默升级永久失效。
+    #[cfg(windows)]
     #[test]
-    fn installer_stage_target_uses_asset_name() {
+    fn installer_stage_name_round_trips_through_parse() {
         let mut info = info_with_asset_url("https://x/setup");
         info.asset_name = setup_name_for("1.2.2");
         info.kind = AssetKind::Installer;
-        // stage_final_name 对三类资产统一返回附件名
-        assert_eq!(stage_final_name(&info), info.asset_name);
+        let staged = stage_final_name(&info);
+        assert_eq!(
+            parse_staged_name(&staged),
+            Some(("1.2.2".to_string(), AssetKind::Installer))
+        );
     }
 
     /// 安装版静默升级的参数契约：固定四个静默/重启开关 + `/LOG` 落盘日志。
