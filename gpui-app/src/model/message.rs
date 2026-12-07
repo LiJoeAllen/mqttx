@@ -108,7 +108,7 @@ pub struct MqttRecord {
     /// 非文本负载的原始字节（合法 UTF-8 时为 None）。文本化会失真
     /// （非法字节被替换为 U+FFFD），详情面板的 Hex/Base64 需要真实报文。
     pub raw_bytes: Option<Arc<[u8]>>,
-    /// 折叠态预览文本（JSON 美化/压平 + 截断），入环形缓冲时计算一次。
+    /// 折叠态预览文本（单行压平 + 截断），入环形缓冲时计算一次。
     /// 渲染热路径每帧对最多数百条可见行直接取用，避免逐帧重复 JSON 解析。
     pub preview: Arc<str>,
 }
@@ -126,63 +126,40 @@ impl MqttRecord {
     }
 }
 
-/// 折叠态预览行数与字符上限：JSON 美化后多行完整展示，超大负载兜底截断
-const PREVIEW_MAX_LINES: usize = 40;
-const PREVIEW_MAX_CHARS: usize = 4000;
+/// 折叠态预览为单行，最多 [`PREVIEW_MAX_CHARS`] 字符，超出补省略号。
+/// JSON 的美化展示只在详情面板按需计算，不进入列表。
+const PREVIEW_MAX_CHARS: usize = 200;
 
-/// 计算折叠态预览：JSON 负载按原始数据美化展示（缩进多行），非 JSON
-/// 压平换行/制表符截 200 字符；含替换字符（U+FFFD）提示切 Hex。
+/// 计算折叠态预览：JSON 压成单行紧凑串，非 JSON 压平换行/制表符；
+/// 含替换字符（U+FFFD）提示切 Hex。
 pub fn compute_preview(payload: &str) -> String {
     let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
-    let mut out = match &parsed {
-        Some(value) => {
-            let pretty = serde_json::to_string_pretty(value).unwrap_or_default();
-            truncate_preview(pretty)
-        }
-        None => {
-            // 单次遍历、截满 200 字符即停：不能为截取 200 字符先把整个
-            // payload（上限 128KB）压平复制再全量计数——预览在每条消息
-            // 入环形缓冲时计算一次，高频消息流下这是热路径
-            let mut s = String::new();
-            for (n, c) in payload.chars().enumerate() {
-                if n == 200 {
-                    s.push('…');
-                    break;
-                }
-                s.push(match c {
-                    '\n' | '\r' | '\t' => ' ',
-                    other => other,
-                });
-            }
-            s
-        }
+    let compact = match &parsed {
+        Some(value) => serde_json::to_string(value).unwrap_or_default(),
+        None => payload.to_string(),
     };
+    let mut out = flatten_and_truncate(&compact);
     if payload.contains('\u{FFFD}') {
         out.push_str(crate::ui::i18n::t("msg.binary_hint"));
     }
     out
 }
 
-/// 截断预览文本：最多 [`PREVIEW_MAX_LINES`] 行、[`PREVIEW_MAX_CHARS`] 字符。
-/// 单次遍历：达到任一上限即停止，不再对全文做二次 lines/chars 计数。
-fn truncate_preview(text: String) -> String {
+/// 压平换行/制表符并按字符截断，超出补省略号。
+/// 单次遍历：达到上限即停止，不再对全文做二次 chars 计数。
+fn flatten_and_truncate(text: &str) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
-    let mut more = false;
-    for (lines, line) in text.lines().enumerate() {
-        let len = line.chars().count();
-        if lines >= PREVIEW_MAX_LINES || chars + len > PREVIEW_MAX_CHARS {
-            more = true;
+    for c in text.chars() {
+        if chars == PREVIEW_MAX_CHARS {
+            out.push('…');
             break;
         }
-        if lines > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
-        chars += len;
-    }
-    if more {
-        out.push('…');
+        out.push(match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        });
+        chars += 1;
     }
     out
 }
@@ -380,29 +357,26 @@ mod preview_tests {
     use super::compute_preview;
 
     #[test]
-    fn preview_json_is_pretty_and_complete_for_typical_payloads() {
-        let payload = r#"{"type":"heartbeat","ts":1790751279869,"data":{"version":"0.1.0","lon":117.229,"lat":31.8206,"uptime":1716450,"rssi":-52}}"#;
-        let out = compute_preview(payload);
-        // JSON 被美化（多行缩进）且常规负载完整展示、不带任何加工注释
-        assert!(out.contains('\n'), "JSON 应多行展示: {out}");
-        assert!(out.contains("\"rssi\": -52"), "常规负载应完整显示: {out}");
-        assert!(!out.contains("//"), "预览不应附加注释: {out}");
-        assert!(!out.contains('…'), "常规负载不应截断: {out}");
+    fn preview_json_is_single_line() {
+        let out = compute_preview(r#"{"type":"heartbeat","data":{"rssi":-52}}"#);
+        assert!(!out.contains('\n'), "JSON 预览必须单行: {out}");
+        assert!(out.contains("\"rssi\":-52"), "JSON 字段应保留: {out}");
     }
 
     #[test]
-    fn preview_truncates_very_deep_json() {
-        // 50 个元素的数组美化后超过 40 行，应截断并带省略号
-        let items: Vec<String> = (0..50).map(|i| i.to_string()).collect();
-        let payload = format!("{{\"a\":[{}]}}", items.join(","));
-        let deep = compute_preview(&payload);
-        assert!(deep.lines().count() <= 41, "超行应截断: {deep}");
-        assert!(deep.contains('…'), "截断应有省略号: {deep}");
+    fn preview_caps_at_200_chars() {
+        let out = compute_preview(&"x".repeat(500));
+        assert!(out.chars().count() <= 201, "超长负载应截断: {}", out.chars().count());
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn preview_flattens_whitespace() {
+        assert_eq!(compute_preview("hello\nworld\t!"), "hello world !");
     }
 
     #[test]
     fn preview_non_json_still_flat() {
-        assert_eq!(compute_preview("hello\nworld"), "hello world");
         assert_eq!(compute_preview("纯文本"), "纯文本");
         assert!(compute_preview("bad\ntext\u{FFFD}").contains("非文本"));
     }
