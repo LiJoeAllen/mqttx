@@ -136,6 +136,24 @@ jobs:
       - name: Build
         run: cargo build --release -p mqttx-desktop --target ${{ matrix.target }}
 
+      # 安装器脚本引用的 languages\ChineseSimplified.isl 依赖 Inno Setup 6.5.0+，
+      # ArchitecturesAllowed=x64compatible 需 6.3+。choco 装的是最新稳定版，这里再断言
+      # 一次版本，让陈旧镜像在编译前就报错，而不是卡在编译中途。
+      - name: Install Inno Setup
+        if: matrix.os == 'windows-latest'
+        run: choco install innosetup --no-progress -y
+
+      - name: Compile Setup.exe
+        if: matrix.os == 'windows-latest'
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $v = [version](Get-Item $iscc).VersionInfo.ProductVersion
+          if ($v -lt [version]'6.5') { throw "Inno Setup >= 6.5 required, found $v" }
+          & $iscc /DMyAppVersion=${{ needs.meta.outputs.version }} `
+            /DBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx.exe" `
+            /DSetupOutputDir="$env:GITHUB_WORKSPACE\dist-setup" `
+            "$env:GITHUB_WORKSPACE\gpui-app\installer\mqttx.iss"
+
       - name: Stage artifact
         shell: bash
         run: |
@@ -151,6 +169,18 @@ jobs:
             shasum -a 256 "$dst" > "$dst.sha256"
           fi
           echo "ASSET_DIR=$out" >> "$GITHUB_ENV"
+
+      # Setup.exe 与裸二进制同落 dist-<target>，随 upload-artifact 一起上传、随 publish
+      # 一起发布；侧车 .sha256 让客户端校验安装包后再静默升级。
+      - name: Stage Setup.exe (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          ver="${{ needs.meta.outputs.version }}"
+          out="dist-${{ matrix.target }}"
+          cp "dist-setup/mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe" "$out/"
+          (cd "$out" && sha256sum "mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe" \
+            > "mqttx-${ver}-x86_64-pc-windows-msvc-setup.exe.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
@@ -188,7 +218,7 @@ jobs:
           stage="$(mktemp -d)"
           for f in artifacts/mqttx-${VER}-*; do
             name="$(basename "$f")"
-            case "$name" in *.sha256) continue ;; esac
+            case "$name" in *.sha256|*-setup.exe) continue ;; esac
             cp -f "$f" "$stage/$name"
             (cd "$stage" && 7z a -y -mx=9 "$OLDPWD/artifacts/$name.7z" "$name")
             (cd artifacts && sha256sum "$name.7z" > "$name.7z.sha256")
