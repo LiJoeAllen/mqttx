@@ -248,6 +248,13 @@ impl MqttXApp {
             .entry(connection_id.clone())
             .or_default()
             .record(record.direction, record.timestamp);
+        // 订阅树的流量感知：只统计真正收到的主题（发布主题不是订阅覆盖范围）
+        if record.direction == crate::model::Direction::Received {
+            self.topic_stats
+                .entry(connection_id.clone())
+                .or_default()
+                .record(record.topic.as_ref(), record.timestamp);
+        }
         let cap = self.settings.max_messages;
         self.messages
             .entry(connection_id)
@@ -258,6 +265,7 @@ impl MqttXApp {
     /// 清空指定连接的消息（内存缓冲随 drop 释放）。
     pub fn clear_messages(&mut self, id: &str) {
         self.messages.remove(id);
+        self.topic_stats.remove(id);
     }
 
     fn push_log(&mut self, entry: LogEntry) {

@@ -9,7 +9,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, notification::Notification, v_flex};
 use gpui_kit::{Context, IntoElement, SharedString, Window, div, px};
 
-use crate::model::{SubscribeOptions, Subscription};
+use crate::model::{ObservedTopic, SubscribeOptions, Subscription, TopicTreeNode};
 use crate::ui::widgets::{field, named_select};
 
 use super::*;
@@ -518,21 +518,23 @@ impl ConnectionView {
     }
 
     pub(super) fn render_subscriptions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let hover_bg = cx.theme().muted;
-        let muted_fg = cx.theme().muted_foreground;
         let conn = self.conn_id.clone();
-        let subs: Vec<Subscription> = self
+        let (subs, tree) = self
             .with_app(cx, |app| {
-                app.subscriptions
+                let subs: Vec<Subscription> = app
+                    .subscriptions
                     .iter()
                     .filter(|s| s.connection_id == conn)
                     .cloned()
-                    .collect()
+                    .collect();
+                let tree =
+                    crate::model::build_topic_tree(&subs, app.topic_stats.get(conn.as_str()));
+                (subs, tree)
             })
             .unwrap_or_default();
-        let active_filter = self.sub_filter.clone();
+        let now_ms = chrono::Local::now().timestamp_millis();
 
-        let mut list = v_flex().gap_0p5();
+        let mut list = v_flex().gap_0p5().py_1();
         if subs.is_empty() {
             list = list.child(
                 v_flex()
@@ -551,259 +553,12 @@ impl ConnectionView {
                             .child(i18n::t("sub.empty_hint")),
                     ),
             );
-        }
-        for sub in subs {
-            let enabled = sub.enabled;
-            let is_active = enabled && active_filter.as_deref() == Some(sub.topic.as_str());
-            let topic = sub.topic.clone();
-            let sub_id = sub.id.clone();
-            let alias = sub.alias.clone().filter(|a| !a.trim().is_empty());
-            let primary = alias.clone().unwrap_or_else(|| topic.clone());
-
-            // 颜色按钮：已设色显示色点，未设显示灰色「+」
-            let color_btn = {
-                let weak_menu = cx.weak_entity();
-                let sid = sub_id.clone();
-                let trigger_id = SharedString::from(format!("sub-color-{}", sub_id));
-                let trigger = if let Some(hue) = sub.color {
-                    Button::new(trigger_id)
-                        .ghost()
-                        .xsmall()
-                        .tooltip(i18n::t("sub.color"))
-                        .accessibility_label(i18n::t("sub.color"))
-                        .child(
-                            div()
-                                .size(px(11.))
-                                .rounded_full()
-                                .bg(hue_color(hue))
-                                .border_1()
-                                .border_color(cx.theme().border),
-                        )
-                } else {
-                    Button::new(trigger_id)
-                        .ghost()
-                        .xsmall()
-                        .tooltip(i18n::t("sub.color"))
-                        .accessibility_label(i18n::t("sub.color"))
-                        .child(
-                            div()
-                                .size(px(11.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(cx.theme().muted)
-                                .text_color(muted_fg)
-                                .text_xs()
-                                .child("+"),
-                        )
-                };
-                // 色点描边用主题底色（双主题下都是「与背景的缝隙」语义）；
-                // 闭包签名拿不到带主题的 cx，提前在 render 取值捕获
-                let swatch_border = cx.theme().background;
-                trigger.dropdown_menu(move |mut menu, _, _| {
-                    for (hue, name) in PRESET_HUES {
-                        let weak = weak_menu.clone();
-                        let sid = sid.clone();
-                        let swatch = hue_color(hue);
-                        // 菜单只显示颜色名，角度数值对用户没有意义
-                        let label = SharedString::from(crate::ui::i18n::t(name));
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .size(px(10.))
-                                            .rounded_full()
-                                            .bg(swatch)
-                                            .border_1()
-                                            .border_color(swatch_border),
-                                    )
-                                    .child(div().text_sm().child(label.clone()))
-                            })
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |view, cx| {
-                                    view.set_subscription_color(&sid, Some(hue), cx);
-                                })
-                                .ok();
-                            }),
-                        );
-                    }
-                    menu = menu.separator();
-                    let weak_rand = weak_menu.clone();
-                    let sid_rand = sid.clone();
-                    menu = menu.item(PopupMenuItem::new(i18n::t("sub.color_random")).on_click(
-                        move |_, _, cx| {
-                            let hue = (uuid::Uuid::new_v4().as_u128() % 360) as f32;
-                            weak_rand
-                                .update(cx, |view, cx| {
-                                    view.set_subscription_color(&sid_rand, Some(hue), cx);
-                                })
-                                .ok();
-                        },
-                    ));
-                    let weak_clear = weak_menu.clone();
-                    let sid_clear = sid.clone();
-                    menu = menu.item(PopupMenuItem::new(i18n::t("sub.color_clear")).on_click(
-                        move |_, _, cx| {
-                            weak_clear
-                                .update(cx, |view, cx| {
-                                    view.set_subscription_color(&sid_clear, None, cx);
-                                })
-                                .ok();
-                        },
-                    ));
-                    menu
-                })
-            };
-
-            let eye_sid = sub_id.clone();
-            let eye_btn = Button::new(SharedString::from(format!("sub-eye-{}", sub_id)))
-                .icon(if enabled {
-                    IconName::Eye
-                } else {
-                    IconName::EyeOff
-                })
-                .ghost()
-                .xsmall()
-                .tooltip(if enabled {
-                    i18n::t("sub.disable")
-                } else {
-                    i18n::t("sub.enable")
-                })
-                .accessibility_label(if enabled {
-                    i18n::t("sub.disable")
-                } else {
-                    i18n::t("sub.enable")
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_subscription_enabled(&eye_sid, cx);
-                }));
-
-            let edit_sid = sub_id.clone();
-            let edit_btn = Button::new(SharedString::from(format!("sub-edit-{}", sub_id)))
-                .icon(IconName::Pencil)
-                .ghost()
-                .xsmall()
-                .tooltip(i18n::t("sub.edit"))
-                .accessibility_label(i18n::t("sub.edit"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let sub = this
-                        .with_app(cx, |app| {
-                            app.subscriptions.iter().find(|s| s.id == edit_sid).cloned()
-                        })
-                        .flatten();
-                    if let Some(sub) = sub {
-                        this.start_edit_subscription(&sub, window, cx);
-                    }
-                }));
-
-            let del_cid = self.conn_id.clone();
-            let del_topic = topic.clone();
-            let del_btn = Button::new(SharedString::from(format!("sub-del-{}", sub_id)))
-                .icon(IconName::Close)
-                .ghost()
-                .xsmall()
-                .tooltip(i18n::t("sub.unsubscribe"))
-                .accessibility_label(i18n::t("sub.unsubscribe"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // 若删除的是当前过滤主题，一并清掉消息过滤并重建列表
-                    let filter_cleared = this.sub_filter.as_deref() == Some(del_topic.as_str());
-                    if filter_cleared {
-                        this.sub_filter = None;
-                    }
-                    if let Some(app) = this.app.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.remove_subscription(&del_cid, &del_topic);
-                            cx.notify();
-                        });
-                    }
-                    // 只有删除的是正在编辑的主题才退出编辑态，编辑别的不受影响
-                    if this.editing.as_deref() == Some(del_topic.as_str()) {
-                        this.editing = None;
-                    }
-                    if filter_cleared {
-                        this.on_filter_changed(cx);
-                    } else {
-                        cx.notify();
-                    }
-                }));
-
-            // 点击区（非按钮）：切换按该主题过滤消息流；禁用的订阅不参与
-            let filter_topic = topic.clone();
-            let click_zone = h_flex()
-                .id(SharedString::from(format!("sub-click-{}", sub_id)))
-                .flex_1()
-                .min_w(px(0.))
-                .when(enabled, |z| {
-                    z.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sub_filter =
-                                if this.sub_filter.as_deref() == Some(filter_topic.as_str()) {
-                                    None
-                                } else {
-                                    Some(filter_topic.clone())
-                                };
-                            // 订阅过滤变化：取消暂停并按新条件重建列表
-                            this.on_filter_changed(cx);
-                        }))
-                })
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .when(!enabled, |t| t.text_color(muted_fg))
-                                .child(primary),
-                        )
-                        .when_some(alias, |v, _| {
-                            v.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(topic.clone()),
-                            )
-                        }),
-                );
-
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "sub-{}-{}",
-                        self.conn_id, sub.id
-                    )))
-                    .gap_1p5()
-                    .items_center()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .when(is_active, |t| t.bg(cx.theme().secondary))
-                    .when(!is_active, |t| t.hover(move |this| this.bg(hover_bg)))
-                    .when(!enabled, |t| t.opacity(0.55))
-                    .child(color_btn)
-                    .child(click_zone)
-                    .child(
-                        div()
-                            .text_xs()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(cx.theme().muted)
-                            .text_color(muted_fg)
-                            .child(format!("Q{}", sub.qos)),
-                    )
-                    .child(eye_btn)
-                    .child(edit_btn)
-                    .child(del_btn),
-            );
+        } else {
+            let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
+            for node in &tree {
+                self.push_tree_rows(node, 0, now_ms, &mut rows, cx);
+            }
+            list = list.children(rows);
         }
 
         v_flex()
@@ -841,5 +596,551 @@ impl ConnectionView {
                     ),
             )
             .child(div().flex_1().overflow_y_scrollbar().px_2().child(list))
+    }
+
+    /// 深度优先展开订阅树：先订阅层级，再挂在其下的实际主题。
+    fn push_tree_rows(
+        &self,
+        node: &TopicTreeNode,
+        depth: usize,
+        now_ms: i64,
+        out: &mut Vec<gpui_kit::AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let collapsed = self.sub_tree_collapsed.contains(&node.path);
+        let togglable = !node.children.is_empty() || !node.observed_children.is_empty();
+        let row = if node.subscription.is_some() {
+            self.render_subscription_row(node, depth, now_ms, collapsed, togglable, cx)
+        } else {
+            self.render_prefix_row(node, depth, now_ms, collapsed, togglable, cx)
+        };
+        out.push(row);
+        if collapsed {
+            return;
+        }
+        for child in &node.children {
+            self.push_tree_rows(child, depth + 1, now_ms, out, cx);
+        }
+        // 单个订阅下的实际主题最多渲染 50 行，其余用计数提示，避免面板被流量打爆
+        const MAX_OBSERVED_ROWS: usize = 50;
+        for observed in node.observed_children.iter().take(MAX_OBSERVED_ROWS) {
+            out.push(self.render_observed_row(node, observed, depth + 1, now_ms, cx));
+        }
+        if node.observed_children.len() > MAX_OBSERVED_ROWS {
+            out.push(
+                div()
+                    .pl(px(6.0 + (depth + 1) as f32 * 12.0 + 14.0))
+                    .pb(px(2.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(i18n::tf(
+                        "sub.tree_more",
+                        &[("n", &(node.observed_children.len() - MAX_OBSERVED_ROWS))],
+                    ))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    /// 折叠/展开按钮；无子节点时占位保持缩进对齐。
+    fn tree_toggle(
+        &self,
+        key: &str,
+        collapsed: bool,
+        togglable: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        if !togglable {
+            return div().w(px(14.)).flex_shrink_0().into_any_element();
+        }
+        let click_key = key.to_string();
+        let label = if collapsed {
+            i18n::t("sub.tree_expand")
+        } else {
+            i18n::t("sub.tree_collapse")
+        };
+        Button::new(SharedString::from(format!("sub-tree-toggle-{key}")))
+            .icon(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .ghost()
+            .xsmall()
+            .tooltip(label)
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.sub_tree_collapsed.remove(&click_key) {
+                    this.sub_tree_collapsed.insert(click_key.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// 条数 + 最近速率徽标（速率只在最近 5 秒有流量时展示）。
+    fn render_traffic(
+        count: u64,
+        rate: f32,
+        last_seen_ms: Option<i64>,
+        now_ms: i64,
+        cx: &Context<Self>,
+    ) -> Vec<gpui_kit::AnyElement> {
+        let muted_fg = cx.theme().muted_foreground;
+        let mut out = Vec::new();
+        if count > 0 {
+            out.push(
+                div()
+                    .text_xs()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(cx.theme().muted)
+                    .text_color(muted_fg)
+                    .child(Self::fmt_count(count))
+                    .into_any_element(),
+            );
+        }
+        if let Some(seen) = last_seen_ms
+            && now_ms.saturating_sub(seen) <= 5_000
+            && rate >= 0.05
+        {
+            let text = if rate < 10.0 {
+                format!("{rate:.1}/s")
+            } else {
+                format!("{rate:.0}/s")
+            };
+            out.push(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn fmt_count(n: u64) -> String {
+        if n < 10_000 {
+            n.to_string()
+        } else {
+            format!("{:.1}k", n as f64 / 1000.0)
+        }
+    }
+
+    /// 非订阅的中间层级：点击按该前缀过滤（`prefix/#`）。
+    fn render_prefix_row(
+        &self,
+        node: &TopicTreeNode,
+        depth: usize,
+        now_ms: i64,
+        collapsed: bool,
+        togglable: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let hover_bg = cx.theme().muted;
+        let filter = format!("{}/#", node.path);
+        let active = self.sub_filter.as_deref() == Some(filter.as_str());
+        let click_filter = filter.clone();
+        h_flex()
+            .id(SharedString::from(format!("sub-tree-prefix-{}", node.path)))
+            .gap_1()
+            .items_center()
+            .pl(px(6.0 + depth as f32 * 12.0))
+            .pr_2()
+            .py_1()
+            .rounded_md()
+            .when(active, |t| t.bg(cx.theme().secondary))
+            .when(!active, |t| t.hover(move |this| this.bg(hover_bg)))
+            .child(self.tree_toggle(&node.path, collapsed, togglable, cx))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "sub-tree-prefix-click-{}",
+                        node.path
+                    )))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sub_filter =
+                            if this.sub_filter.as_deref() == Some(click_filter.as_str()) {
+                                None
+                            } else {
+                                Some(click_filter.clone())
+                            };
+                        this.on_filter_changed(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_sm()
+                            .text_color(muted_fg)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(node.segment.clone()),
+                    ),
+            )
+            .children(Self::render_traffic(
+                node.count,
+                node.rate,
+                node.last_seen_ms,
+                now_ms,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// 实际收到的具体主题（挂在最能解释它的订阅节点下）。
+    fn render_observed_row(
+        &self,
+        parent: &TopicTreeNode,
+        observed: &ObservedTopic,
+        depth: usize,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let hover_bg = cx.theme().muted;
+        let active = self.sub_filter.as_deref() == Some(observed.topic.as_str());
+        let topic = observed.topic.clone();
+        let click_topic = topic.clone();
+        let dot = match parent.subscription.as_ref().and_then(|s| s.color) {
+            Some(color) => div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(hue_color(color))
+                .flex_shrink_0(),
+            None => div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(muted_fg)
+                .flex_shrink_0(),
+        };
+        h_flex()
+            .id(SharedString::from(format!(
+                "sub-tree-topic-{}-{topic}",
+                parent.path
+            )))
+            .gap_1p5()
+            .items_center()
+            .pl(px(6.0 + depth as f32 * 12.0 + 14.0))
+            .pr_2()
+            .py_0p5()
+            .rounded_md()
+            .when(active, |t| t.bg(cx.theme().secondary))
+            .when(!active, |t| t.hover(move |this| this.bg(hover_bg)))
+            .child(dot)
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "sub-tree-topic-click-{}-{topic}",
+                        parent.path
+                    )))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sub_filter =
+                            if this.sub_filter.as_deref() == Some(click_topic.as_str()) {
+                                None
+                            } else {
+                                Some(click_topic.clone())
+                            };
+                        this.on_filter_changed(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(topic.clone()),
+                    ),
+            )
+            .children(Self::render_traffic(
+                observed.count,
+                observed.rate,
+                Some(observed.last_seen_ms),
+                now_ms,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// 订阅节点：保留原订阅行的颜色/启停/编辑/退订操作，并加上层级、折叠与流量徽标。
+    fn render_subscription_row(
+        &self,
+        node: &TopicTreeNode,
+        depth: usize,
+        now_ms: i64,
+        collapsed: bool,
+        togglable: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let Some(sub) = node.subscription.as_ref() else {
+            return div().into_any_element();
+        };
+        let hover_bg = cx.theme().muted;
+        let muted_fg = cx.theme().muted_foreground;
+        let enabled = sub.enabled;
+        let is_active = enabled && self.sub_filter.as_deref() == Some(sub.topic.as_str());
+        let topic = sub.topic.clone();
+        let sub_id = sub.id.clone();
+        let alias = sub.alias.clone().filter(|a| !a.trim().is_empty());
+        let primary = alias.clone().unwrap_or_else(|| node.segment.clone());
+
+        // 颜色按钮：已设色显示色点，未设显示灰色「+」
+        let color_btn = {
+            let weak_menu = cx.weak_entity();
+            let sid = sub_id.clone();
+            let trigger_id = SharedString::from(format!("sub-color-{}", sub_id));
+            let trigger = if let Some(hue) = sub.color {
+                Button::new(trigger_id)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(i18n::t("sub.color"))
+                    .accessibility_label(i18n::t("sub.color"))
+                    .child(
+                        div()
+                            .size(px(11.))
+                            .rounded_full()
+                            .bg(hue_color(hue))
+                            .border_1()
+                            .border_color(cx.theme().border),
+                    )
+            } else {
+                Button::new(trigger_id)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(i18n::t("sub.color"))
+                    .accessibility_label(i18n::t("sub.color"))
+                    .child(
+                        div()
+                            .size(px(11.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(cx.theme().muted)
+                            .text_color(muted_fg)
+                            .text_xs()
+                            .child("+"),
+                    )
+            };
+            let swatch_border = cx.theme().background;
+            trigger.dropdown_menu(move |mut menu, _, _| {
+                for (hue, name) in PRESET_HUES {
+                    let weak = weak_menu.clone();
+                    let sid = sid.clone();
+                    let swatch = hue_color(hue);
+                    let label = SharedString::from(crate::ui::i18n::t(name));
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(10.))
+                                        .rounded_full()
+                                        .bg(swatch)
+                                        .border_1()
+                                        .border_color(swatch_border),
+                                )
+                                .child(div().text_sm().child(label.clone()))
+                        })
+                        .on_click(move |_, _, cx| {
+                            weak.update(cx, |view, cx| {
+                                view.set_subscription_color(&sid, Some(hue), cx);
+                            })
+                            .ok();
+                        }),
+                    );
+                }
+                menu = menu.separator();
+                let weak_rand = weak_menu.clone();
+                let sid_rand = sid.clone();
+                menu = menu.item(PopupMenuItem::new(i18n::t("sub.color_random")).on_click(
+                    move |_, _, cx| {
+                        let hue = (uuid::Uuid::new_v4().as_u128() % 360) as f32;
+                        weak_rand
+                            .update(cx, |view, cx| {
+                                view.set_subscription_color(&sid_rand, Some(hue), cx);
+                            })
+                            .ok();
+                    },
+                ));
+                let weak_clear = weak_menu.clone();
+                let sid_clear = sid.clone();
+                menu = menu.item(PopupMenuItem::new(i18n::t("sub.color_clear")).on_click(
+                    move |_, _, cx| {
+                        weak_clear
+                            .update(cx, |view, cx| {
+                                view.set_subscription_color(&sid_clear, None, cx);
+                            })
+                            .ok();
+                    },
+                ));
+                menu
+            })
+        };
+
+        let eye_sid = sub_id.clone();
+        let eye_btn = Button::new(SharedString::from(format!("sub-eye-{}", sub_id)))
+            .icon(if enabled {
+                IconName::Eye
+            } else {
+                IconName::EyeOff
+            })
+            .ghost()
+            .xsmall()
+            .tooltip(if enabled {
+                i18n::t("sub.disable")
+            } else {
+                i18n::t("sub.enable")
+            })
+            .accessibility_label(if enabled {
+                i18n::t("sub.disable")
+            } else {
+                i18n::t("sub.enable")
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_subscription_enabled(&eye_sid, cx);
+            }));
+
+        let edit_sid = sub_id.clone();
+        let edit_btn = Button::new(SharedString::from(format!("sub-edit-{}", sub_id)))
+            .icon(IconName::Pencil)
+            .ghost()
+            .xsmall()
+            .tooltip(i18n::t("sub.edit"))
+            .accessibility_label(i18n::t("sub.edit"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let sub = this
+                    .with_app(cx, |app| {
+                        app.subscriptions.iter().find(|s| s.id == edit_sid).cloned()
+                    })
+                    .flatten();
+                if let Some(sub) = sub {
+                    this.start_edit_subscription(&sub, window, cx);
+                }
+            }));
+
+        let del_cid = self.conn_id.clone();
+        let del_topic = topic.clone();
+        let del_btn = Button::new(SharedString::from(format!("sub-del-{}", sub_id)))
+            .icon(IconName::Close)
+            .ghost()
+            .xsmall()
+            .tooltip(i18n::t("sub.unsubscribe"))
+            .accessibility_label(i18n::t("sub.unsubscribe"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // 若删除的是当前过滤主题，一并清掉消息过滤并重建列表
+                let filter_cleared = this.sub_filter.as_deref() == Some(del_topic.as_str());
+                if filter_cleared {
+                    this.sub_filter = None;
+                }
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.remove_subscription(&del_cid, &del_topic);
+                        cx.notify();
+                    });
+                }
+                // 只有删除的是正在编辑的主题才退出编辑态，编辑别的不受影响
+                if this.editing.as_deref() == Some(del_topic.as_str()) {
+                    this.editing = None;
+                }
+                if filter_cleared {
+                    this.on_filter_changed(cx);
+                } else {
+                    cx.notify();
+                }
+            }));
+
+        let filter_topic = topic.clone();
+        let click_zone = h_flex()
+            .id(SharedString::from(format!("sub-click-{}", sub_id)))
+            .flex_1()
+            .min_w(px(0.))
+            .when(enabled, |z| {
+                z.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sub_filter =
+                            if this.sub_filter.as_deref() == Some(filter_topic.as_str()) {
+                                None
+                            } else {
+                                Some(filter_topic.clone())
+                            };
+                        // 订阅过滤变化：取消暂停并按新条件重建列表
+                        this.on_filter_changed(cx);
+                    }))
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .when(!enabled, |t| t.text_color(muted_fg))
+                            .child(primary),
+                    )
+                    .when_some(alias, |v, _| {
+                        v.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(topic.clone()),
+                        )
+                    }),
+            );
+
+        h_flex()
+            .id(SharedString::from(format!(
+                "sub-{}-{}",
+                self.conn_id, sub.id
+            )))
+            .gap_1p5()
+            .items_center()
+            .pl(px(6.0 + depth as f32 * 12.0))
+            .pr_2()
+            .py_1p5()
+            .rounded_md()
+            .when(is_active, |t| t.bg(cx.theme().secondary))
+            .when(!is_active, |t| t.hover(move |this| this.bg(hover_bg)))
+            .when(!enabled, |t| t.opacity(0.55))
+            .child(self.tree_toggle(&node.path, collapsed, togglable, cx))
+            .child(color_btn)
+            .child(click_zone)
+            .children(Self::render_traffic(
+                node.count,
+                node.rate,
+                node.last_seen_ms,
+                now_ms,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(cx.theme().muted)
+                    .text_color(muted_fg)
+                    .child(format!("Q{}", sub.qos)),
+            )
+            .child(eye_btn)
+            .child(edit_btn)
+            .child(del_btn)
+            .into_any_element()
     }
 }

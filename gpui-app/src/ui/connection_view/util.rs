@@ -65,24 +65,9 @@ pub(super) fn extract_placeholder_keys(topic: &str, payload: &str) -> Vec<String
     out
 }
 
-/// MQTT 主题过滤器匹配：`+` 匹配单层，`#` 匹配本层及以下（可匹配父级本身）。
-/// 迭代器逐段比较、零分配——消息面板过滤激活时每帧对环形缓冲里的每条记录调用。
-pub(super) fn topic_matches(filter: &str, topic: &str) -> bool {
-    let mut t = topic.split('/');
-    for f in filter.split('/') {
-        if f == "#" {
-            // 走到这里说明前面的层已逐层匹配（否则早已返回 false），
-            // # 匹配剩余全部层级，"a/#" 也匹配 "a" 自身
-            return true;
-        }
-        match t.next() {
-            Some(tp) if f == "+" || f == tp => {}
-            _ => return false,
-        }
-    }
-    // 过滤器耗尽时主题也必须恰好耗尽
-    t.next().is_none()
-}
+/// MQTT 主题过滤器匹配由 `model::topic_matches` 提供（订阅树同样使用），
+/// 这里保留 `pub(super)` 别名，既有调用点无需改动。
+pub(super) use crate::model::topic_matches;
 
 /// 挑选消息着色用的订阅色：先看精确匹配，再看通配匹配；只考虑启用且已设色的订阅。
 pub(super) fn pick_subscription_color(subs: &[Subscription], topic: &str) -> Option<f32> {

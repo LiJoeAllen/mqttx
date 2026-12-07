@@ -14,6 +14,7 @@ mod message;
 mod publish;
 mod settings;
 mod subscription;
+mod topic_tree;
 mod variable;
 
 pub use connection::*;
@@ -22,6 +23,7 @@ pub use message::*;
 pub use publish::*;
 pub use settings::*;
 pub use subscription::*;
+pub use topic_tree::*;
 pub use variable::*;
 
 #[cfg(test)]

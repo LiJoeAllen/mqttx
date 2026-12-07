@@ -177,6 +177,8 @@ pub struct ConnectionView {
     editing: Option<String>,
     /// 点击订阅项激活的消息过滤主题（再点一次取消）
     sub_filter: Option<String>,
+    /// 订阅树：被用户折叠的节点路径（过滤器层级）
+    sub_tree_collapsed: std::collections::HashSet<String>,
 
     // 发布
     pub_topic: Entity<InputState>,
@@ -310,6 +312,7 @@ impl ConnectionView {
             sub_show_advanced: false,
             editing: None,
             sub_filter: None,
+            sub_tree_collapsed: std::collections::HashSet::new(),
             pub_topic,
             payload,
             pub_qos,
