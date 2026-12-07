@@ -211,6 +211,7 @@
 "lang.en": "English"
 "lang.system": "跟随系统"
 "lang.zh": "中文"
+"msg.back_to_latest": "回到最新"
 "msg.binary_hint": "（非文本，详情可切 Hex）"
 "msg.clear_confirm": "确定清空当前连接的全部消息吗？此操作不可撤销。"
 "msg.clear_sub_filter": "清除订阅过滤"

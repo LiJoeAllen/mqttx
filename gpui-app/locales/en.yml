@@ -211,6 +211,7 @@
 "lang.en": "English"
 "lang.system": "Follow system"
 "lang.zh": "中文"
+"msg.back_to_latest": "Back to latest"
 "msg.binary_hint": " (binary — switch to Hex in details)"
 "msg.clear_confirm": "Clear all messages of this connection? This cannot be undone."
 "msg.clear_sub_filter": "Clear subscription filter"
