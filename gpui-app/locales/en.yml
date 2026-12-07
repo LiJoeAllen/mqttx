@@ -220,6 +220,7 @@
 "msg.copy_details": "Copy full details (incl. MQTT 5 props)"
 "msg.copy_payload": "Copy raw payload"
 "msg.copy_topic": "Copy topic"
+"msg.detail_close": "Close details"
 "msg.count": "{n} msgs"
 "msg.details": "Details"
 "msg.details_copied": "Details copied"

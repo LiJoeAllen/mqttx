@@ -220,6 +220,7 @@
 "msg.copy_details": "复制完整详情（含 v5 属性）"
 "msg.copy_payload": "复制负载原文"
 "msg.copy_topic": "复制主题"
+"msg.detail_close": "关闭详情"
 "msg.count": "{n} 条"
 "msg.details": "详情"
 "msg.details_copied": "已复制详情"
