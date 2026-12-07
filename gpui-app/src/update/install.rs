@@ -464,10 +464,48 @@ fn fetch_expected_sha256(candidates: &[String]) -> Result<Option<String>, String
     Ok(None)
 }
 
+/// 暂存物的类型是否可用于当前安装模式：安装版只认 Setup 安装包，便携版只认
+/// 裸二进制（`SevenZ` 暂存物不存在——解压产物记 `RawBinary`，恒不允许）。
+///
+/// 模式过滤是硬约束：安装版绝不能走自替换（会绕开 Setup，破坏安装目录与
+/// 卸载信息的一致性），便携版也没法"运行"一个装去别处的 Setup——扫描到
+/// 与模式不符的暂存物时宁可重新下载，也不能装错形态。
+fn kind_allowed(kind: AssetKind, mode: InstallMode) -> bool {
+    matches!(
+        (mode, kind),
+        (InstallMode::Installed, AssetKind::Installer)
+            | (InstallMode::Portable, AssetKind::RawBinary)
+    )
+}
+
+/// 从候选中选出当前模式下可装、且比 `current` 新的最新版本（readdir 顺序
+/// 不保证有序）。类型不符或未比当前新的候选一律剔除，无可选返回 None。
+fn select_staged(
+    cands: Vec<(String, AssetKind, PathBuf)>,
+    current: &str,
+    mode: InstallMode,
+) -> Option<(String, PathBuf)> {
+    let mut best: Option<(String, PathBuf)> = None;
+    for (version, kind, path) in cands {
+        if !kind_allowed(kind, mode) || !is_newer(&version, current) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(v, _)| is_newer(&version, v)) {
+            best = Some((version, path));
+        }
+    }
+    best
+}
+
+/// 暂存版本是否已过期（≤ 当前运行版本）。过期档留着只会占盘并干扰下次扫描。
+fn is_staged_obsolete(version: &str, current: &str) -> bool {
+    !is_newer(version, current)
+}
+
 /// 多个版本并存时取最新版本（readdir 顺序不保证有序）。
 pub fn load_staged() -> Option<StagedUpdate> {
     let dir = stage_dir().ok()?;
-    let mut best: Option<StagedUpdate> = None;
+    let mut cands: Vec<(String, AssetKind, PathBuf)> = Vec::new();
     for e in std::fs::read_dir(&dir).ok()?.flatten() {
         if !e.path().is_file() {
             continue;
@@ -477,23 +515,43 @@ pub fn load_staged() -> Option<StagedUpdate> {
         let Some((version, kind)) = parse_staged_name(&name) else {
             continue;
         };
-        if !is_newer(&version, current_version()) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|b| is_newer(&version, &b.version)) {
-            // 启动扫描时重算哈希：安装同意标记绑定了它，缺了就无法判定"是否已同意"
-            let Ok(sha256) = file_sha256(&e.path()) else {
-                continue;
-            };
-            best = Some(StagedUpdate {
-                version,
-                path: e.path(),
-                sha256,
-                kind,
-            });
+        cands.push((version, kind, e.path()));
+    }
+    let (version, path) = select_staged(cands, current_version(), install_mode())?;
+    // 类型从选中文件名按命名约定回读，与收集时的解析一致
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let kind = parse_staged_name(&name)?.1;
+    // 启动扫描时重算哈希：安装同意标记绑定了它，缺了就无法判定"是否已同意"
+    let sha256 = file_sha256(&path).ok()?;
+    Some(StagedUpdate {
+        version,
+        path,
+        sha256,
+        kind,
+    })
+}
+
+/// 启动时清理过期的暂存文件（版本 ≤ 当前运行版本）。
+///
+/// 典型残留：安装版静默安装成功后，Setup.exe 仍躺在暂存目录——新版本首启时
+/// 它已是"过期档"，不清掉会一直占着几十 MB。解析不出命名约定的文件
+/// （`.tmp` 中间产物、`.sha256` 侧车等）不归这里管，仍由 [`cleanup_old`] 处理。
+pub fn remove_obsolete_staged() {
+    let Ok(dir) = stage_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if let Some((version, _)) = parse_staged_name(&name)
+            && is_staged_obsolete(&version, current_version())
+        {
+            let _ = std::fs::remove_file(e.path());
         }
     }
-    best
 }
 
 /// 安装暂存的更新：替换自身并拉起新进程（旧文件改名 `.old`，
@@ -605,6 +663,9 @@ const OLD_BACKUP_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 
 /// `.old` 是本版本唯一的回滚备份：**不能一启动就删**。策略是保留最近一份直到超过
 /// `OLD_BACKUP_KEEP`，更早的备份立即清理。
 pub fn cleanup_old() {
+    // 先清过期暂存（版本 ≤ 当前版本，如静默安装成功后遗留的 Setup.exe），
+    // 避免占盘的过期档被下次扫描反复看到
+    remove_obsolete_staged();
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
         && let Ok(entries) = std::fs::read_dir(dir)
@@ -759,5 +820,38 @@ mod tests {
         let name = setup_name_for("1.2.2");
         let (v, k) = parse_staged_name(&name).unwrap();
         assert_eq!((v.as_str(), k), ("1.2.2", AssetKind::Installer));
+    }
+
+    #[test]
+    fn staged_obsolete_includes_equal_version() {
+        assert!(is_staged_obsolete("1.2.5", "1.2.5"));
+        assert!(is_staged_obsolete("1.2.4", "1.2.5"));
+        assert!(!is_staged_obsolete("1.2.6", "1.2.5"));
+    }
+
+    #[test]
+    fn select_staged_filters_by_mode_and_picks_newest() {
+        let p = |n: &str| std::path::PathBuf::from(n);
+        let cands = vec![
+            ("1.0.0".to_string(), AssetKind::RawBinary, p("a")),
+            ("1.1.0".to_string(), AssetKind::Installer, p("b")),
+            ("1.2.0".to_string(), AssetKind::RawBinary, p("c")),
+        ];
+        assert_eq!(
+            select_staged(cands.clone(), "1.0.0", InstallMode::Installed),
+            Some(("1.1.0".to_string(), p("b")))
+        );
+        assert_eq!(
+            select_staged(cands, "1.0.0", InstallMode::Portable),
+            Some(("1.2.0".to_string(), p("c")))
+        );
+        assert_eq!(
+            select_staged(
+                vec![("1.0.0".to_string(), AssetKind::Installer, p("x"))],
+                "1.0.0",
+                InstallMode::Installed
+            ),
+            None
+        );
     }
 }
