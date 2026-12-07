@@ -267,3 +267,60 @@ jobs:
           fi
           [ -n "$notes_file" ] && rm -f "$notes_file"
           gh release upload "$VER" -R "$GITHUB_REPOSITORY" artifacts/* --clobber
+
+  # ─── 镜像到 Gitee Release ────────────────────────────────────
+  # 国内 GitHub 不可达时，已安装客户端仍能从 Gitee 下载安装包。Release 正文归
+  # Gitee Go 维护：缺失时创建（正文=tag 名），已存在则只读，绝不 PATCH。
+  mirror-gitee:
+    name: Mirror Windows assets to Gitee
+    needs: [meta, publish]
+    runs-on: ubuntu-latest
+    # Gitee 凭据只给本 job。job 级 if 读不到 env 上下文，故守卫放在各 step 的 if。
+    env:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+    steps:
+      - name: Download Windows assets
+        if: env.GITEE_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.meta.outputs.version }}
+        run: gh release download "$VER" -R "$GITHUB_REPOSITORY" -D gitee-assets -p '*windows-msvc*'
+
+      - name: Upload to Gitee release
+        if: env.GITEE_TOKEN != ''
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5/repos/LiJoeAllen/mqttx/releases"
+          tag="$VER"
+          rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" | jq -r '.id? // empty')"
+          if [ -z "$rid" ]; then
+            payload="$(jq -n --arg tag "$tag" \
+              '{tag_name:$tag, name:$tag, body:$tag, target_commitish:"master",
+                draft:false, prerelease:false}')"
+            rid="$(curl -sS -X POST "$api?access_token=$GITEE_TOKEN" \
+              -H 'Content-Type: application/json' -d "$payload" | jq -r '.id? // empty')"
+          fi
+          # 创建冲突（并发已建）或接口报错时回读一次；仍拿不到 id 才失败。
+          if [ -z "$rid" ]; then
+            rid="$(curl -sS "$api/tags/$tag?access_token=$GITEE_TOKEN" | jq -r '.id? // empty')"
+          fi
+          if [ -z "$rid" ]; then echo "创建 Gitee Release 失败" >&2; exit 1; fi
+          total="$(ls gitee-assets | wc -l)"
+          ok=0
+          for f in gitee-assets/*; do
+            name="$(basename "$f")"
+            aid="$(curl -sS "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
+              | jq -r --arg n "$name" 'first(.[]? | select(.name==$n) | .id) // empty')"
+            if [ -n "$aid" ] && [ "$aid" != "null" ]; then
+              curl -sS -X DELETE "$api/$rid/attach_files/$aid?access_token=$GITEE_TOKEN" || true
+            fi
+            if curl -sS -f -X POST "$api/$rid/attach_files?access_token=$GITEE_TOKEN" \
+              -F "file=@$f"; then
+              ok=$((ok + 1))
+            else
+              echo "上传失败（可能同名附件已存在）: $name"
+            fi
+          done
+          echo "已镜像 ${ok}/${total} 个 Windows 资产到 Gitee $tag"
