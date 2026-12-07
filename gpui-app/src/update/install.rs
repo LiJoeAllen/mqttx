@@ -19,8 +19,12 @@ fn stage_dir() -> Result<PathBuf, String> {
 
 /// 下载并校验到暂存区，返回待安装的更新。
 ///
-/// 附件为 7z 压缩包：下载 → 校验 → 解压出二进制暂存（压缩包随即删除）。
-/// 回退路径（裸二进制附件）直接校验暂存。
+/// 按 `info.kind` 分派三类附件的暂存路径：
+/// - 7z 压缩包：下载 → 校验 → 解压出二进制暂存（压缩包随即删除，暂存物记 `RawBinary`）；
+/// - Windows Setup 安装包：下载 → 校验 → 原样改名暂存（不解压、不做 7z 条目校验，
+///   暂存物记 `Installer`，运行由安装路径负责）；
+/// - 裸二进制：下载 → 校验 → 原样改名暂存（旧发布方式的回退路径，记 `RawBinary`）。
+///
 /// `on_progress(downloaded, total)` 在阻塞线程上回调，total 为 0 表示未知。
 pub fn download_and_stage(
     info: &UpdateInfo,
@@ -28,12 +32,7 @@ pub fn download_and_stage(
 ) -> Result<StagedUpdate, String> {
     let dir = stage_dir()?;
     let binary_name = binary_name_for(&info.version);
-    let is_7z = info.asset_name.ends_with(".7z");
-    let final_name = if is_7z {
-        asset_name_for(&info.version)
-    } else {
-        binary_name.clone()
-    };
+    let final_name = stage_final_name(info);
     // tmp 名加入毫秒时间戳：同 pid 并发下载不共用文件
     let tmp = dir.join(format!(
         "{}.{}.{}.tmp",
@@ -84,36 +83,41 @@ pub fn download_and_stage(
     }
 
     // 清掉其他版本的残留暂存文件，避免堆积与误装旧版
-    let staged_path = if is_7z {
-        // 安全前置校验：sevenz-rust 0.6.1 的 decompress_file 直接把 entry.name()
-        // 拼到目标目录（de_funcs.rs: dest.join(entry.name())），不校验 ".."、
-        // 绝对路径与盘符，还会为条目创建父目录，恶意归档足以越界写文件。
-        // 打包端约定归档内只有 binary_name 一个条目，因此这里要求完全一致。
-        if let Err(e) = verify_archive_entries(&tmp, &binary_name) {
+    let (staged_path, staged_kind) = match info.kind {
+        AssetKind::SevenZ => {
+            // 安全前置校验：sevenz-rust 0.6.1 的 decompress_file 直接把 entry.name()
+            // 拼到目标目录（de_funcs.rs: dest.join(entry.name())），不校验 ".."、
+            // 绝对路径与盘符，还会为条目创建父目录，恶意归档足以越界写文件。
+            // 打包端约定归档内只有 binary_name 一个条目，因此这里要求完全一致。
+            if let Err(e) = verify_archive_entries(&tmp, &binary_name) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            // 解压到暂存目录，取出二进制后删掉压缩包
+            if let Err(e) = sevenz_rust::decompress_file(&tmp, &dir) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(crate::ui::i18n::tf("update.err_decompress", &[("e", &e)]));
+            }
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            let extracted = dir.join(&binary_name);
+            if !extracted.exists() {
+                return Err(crate::ui::i18n::tf(
+                    "update.err_missing_binary",
+                    &[("name", &binary_name)],
+                ));
+            }
+            // 确认解压产物后再清理其他版本，最后返回二进制路径
+            remove_other_staged(&dir, &extracted);
+            (extracted, AssetKind::RawBinary)
         }
-        // 解压到暂存目录，取出二进制后删掉压缩包
-        if let Err(e) = sevenz_rust::decompress_file(&tmp, &dir) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(crate::ui::i18n::tf("update.err_decompress", &[("e", &e)]));
+        // Setup 安装包与裸二进制同为「校验后原样改名暂存」：安装包不解压、
+        // 不做 7z 条目校验，暂存名即 `-setup.exe` 附件名（仅 Windows 会下载）。
+        AssetKind::Installer | AssetKind::RawBinary => {
+            remove_other_staged(&dir, &dst);
+            std::fs::rename(&tmp, &dst)
+                .map_err(|e| crate::ui::i18n::tf("update.err_stage_rename", &[("e", &e)]))?;
+            (dst, info.kind)
         }
-        let _ = std::fs::remove_file(&tmp);
-        let extracted = dir.join(&binary_name);
-        if !extracted.exists() {
-            return Err(crate::ui::i18n::tf(
-                "update.err_missing_binary",
-                &[("name", &binary_name)],
-            ));
-        }
-        // 确认解压产物后再清理其他版本，最后返回二进制路径
-        remove_other_staged(&dir, &extracted);
-        extracted
-    } else {
-        remove_other_staged(&dir, &dst);
-        std::fs::rename(&tmp, &dst)
-            .map_err(|e| crate::ui::i18n::tf("update.err_stage_rename", &[("e", &e)]))?;
-        dst
     };
     // 非 Windows 平台补可执行位：File::create 落盘默认 0644，rename 保留权限，
     // 直接 spawn 会 EACCES —— 这正是 Linux/macOS 自更新必定失败的原因。
@@ -123,14 +127,19 @@ pub fn download_and_stage(
     }
     // 记录最终二进制的哈希：安装同意标记与安装前复核都绑定它
     let sha256 = file_sha256(&staged_path)?;
-    // 两条现行路径暂存的最终产物都是裸二进制：7z 分支解压出二进制、
-    // 非 7z 分支改名裸二进制。Setup 安装包的下载路径由后续任务接入。
     Ok(StagedUpdate {
         version: info.version.clone(),
         path: staged_path,
         sha256,
-        kind: AssetKind::RawBinary,
+        kind: staged_kind,
     })
+}
+
+/// 暂存的最终文件名：三类资产统一取附件名。裸二进制与 7z 的附件名本就按 CI
+/// 命名约定生成（7z 解压产物另行以 [`binary_name_for`] 落名）；Setup 安装包
+/// 不解压，暂存名即 `-setup.exe` 附件名，[`parse_staged_name`] 据此回读类型。
+fn stage_final_name(info: &UpdateInfo) -> String {
+    info.asset_name.clone()
 }
 
 /// 计算文件的 sha256（小写 hex）。
@@ -732,5 +741,23 @@ mod tests {
         assert_eq!(urls.len(), 3, "显式 + 构造 2 条，无重复: {urls:?}");
         assert!(urls[1].starts_with(GITEE_RELEASES_PAGE));
         assert!(urls.iter().all(|u| u.ends_with(".sha256")));
+    }
+
+    #[test]
+    fn installer_stage_target_uses_asset_name() {
+        let mut info = info_with_asset_url("https://x/setup");
+        info.asset_name = setup_name_for("1.2.2");
+        info.kind = AssetKind::Installer;
+        // stage_final_name 对三类资产统一返回附件名
+        assert_eq!(stage_final_name(&info), info.asset_name);
+    }
+
+    // setup 暂存名只在 Windows 产生/解析（见 parse_staged_name 的 cfg! 门控）
+    #[cfg(windows)]
+    #[test]
+    fn staged_kind_round_trips_through_parse() {
+        let name = setup_name_for("1.2.2");
+        let (v, k) = parse_staged_name(&name).unwrap();
+        assert_eq!((v.as_str(), k), ("1.2.2", AssetKind::Installer));
     }
 }
