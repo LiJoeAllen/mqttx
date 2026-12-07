@@ -2,12 +2,21 @@
 
 use crate::ui::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
+
+/// KvEditor 的变更事件：任一 key/value 输入变化时发出，
+/// 供发布预设/管理对话框的 dirty 状态订阅。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvEditorEvent {
+    Change,
+}
+
+impl EventEmitter<KvEditorEvent> for KvEditor {}
 
 /// MQTT 5 用户属性等 key/value 列表编辑器。
 pub struct KvEditor {
@@ -17,6 +26,7 @@ pub struct KvEditor {
     /// 去重会静默丢数据，须传 false。
     dedup: bool,
     pub rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    _subs: Vec<Subscription>,
 }
 
 impl KvEditor {
@@ -31,6 +41,7 @@ impl KvEditor {
             id_prefix: id_prefix.into(),
             dedup,
             rows: Vec::new(),
+            _subs: Vec::new(),
         };
         for (k, v) in pairs {
             editor.push(Some((k.as_str(), v.as_str())), window, cx);
@@ -56,6 +67,18 @@ impl KvEditor {
             }
             s
         });
+        self._subs
+            .push(cx.subscribe(&key, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.emit(KvEditorEvent::Change);
+                }
+            }));
+        self._subs
+            .push(cx.subscribe(&value, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.emit(KvEditorEvent::Change);
+                }
+            }));
         self.rows.push((key, value));
     }
 

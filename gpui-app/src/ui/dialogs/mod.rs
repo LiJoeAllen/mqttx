@@ -3,6 +3,7 @@
 pub mod aliyun_dialog;
 pub mod presets_dialog;
 pub mod resource_dialog;
+pub mod save_preset_dialog;
 pub mod settings_dialog;
 pub mod shortcuts_dialog;
 pub mod variables_dialog;

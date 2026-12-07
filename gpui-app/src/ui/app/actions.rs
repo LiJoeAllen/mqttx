@@ -235,13 +235,21 @@ impl MqttXApp {
         self.storage.save_presets(&self.presets);
     }
 
-    /// 保存一个发布预设（按 name 去重更新）。
-    pub fn upsert_publish_preset(&mut self, name: String, params: PublishParams) {
-        match self.presets.iter_mut().find(|p| p.name == name) {
-            Some(p) => p.params = params,
-            None => self.presets.push(PublishPreset::new(name, params)),
+    /// 记录预设被套用的时间；选择器按最近使用排序。
+    pub fn touch_publish_preset(&mut self, id: &str) {
+        if let Some(p) = self.presets.iter_mut().find(|p| p.id == id) {
+            p.last_used_at = Some(chrono::Utc::now().timestamp_millis());
+            self.storage.save_presets(&self.presets);
         }
-        self.storage.save_presets(&self.presets);
+    }
+
+    /// 用发布面板当前内容更新已有预设（不新建、不改名）。
+    pub fn update_publish_preset(&mut self, id: &str, params: PublishParams) {
+        if let Some(p) = self.presets.iter_mut().find(|p| p.id == id) {
+            p.params = params;
+            p.last_used_at = Some(chrono::Utc::now().timestamp_millis());
+            self.storage.save_presets(&self.presets);
+        }
     }
 
     pub fn delete_publish_preset(&mut self, id: &str) {

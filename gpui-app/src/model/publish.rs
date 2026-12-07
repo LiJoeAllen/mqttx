@@ -35,8 +35,12 @@ pub struct PublishParams {
 pub struct PublishPreset {
     pub id: String,
     pub name: String,
+    /// 预留：按连接隔离预设。当前版本全局共享，未写入。
     #[serde(default)]
     pub connection_id: Option<String>,
+    /// 最近一次套用/更新的时间（unix 毫秒）。选择器按它排序。
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
     #[serde(flatten)]
     pub params: PublishParams,
 }
@@ -47,6 +51,7 @@ impl PublishPreset {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
             connection_id: None,
+            last_used_at: None,
             params,
         }
     }

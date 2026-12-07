@@ -1,18 +1,20 @@
-//! 发布：参数收集/发送、发布预设菜单与保存对话框。
+//! 发布：参数收集/发送、发布预设 chip 条/选择器与保存对话框。
 
 use crate::ui::IconName;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Input, InputState, Textarea};
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, notification::Notification, v_flex};
 use gpui_kit::{App, Context, Entity, IntoElement, SharedString, Window, div, px};
 
-use crate::model::{PayloadFormat, PublishParams, render_template};
+use crate::model::{PayloadFormat, PublishParams, PublishPreset, render_template};
+use crate::ui::dialogs::save_preset_dialog;
 use crate::ui::widgets::{KvEditor, field, named_select};
 
+use super::presets::{PresetPicker, recent_presets, short_name, unique_name};
 use super::*;
 use crate::ui::i18n;
 
@@ -200,6 +202,9 @@ impl ConnectionView {
         // KvEditor 不支持运行时整体替换，直接重建实体回填用户属性
         self.user_props =
             cx.new(|cx| KvEditor::new("pub", &params.user_properties, false, window, cx));
+        self._user_props_sub = cx.subscribe(&self.user_props, |this, _, _: &KvEditorEvent, cx| {
+            this.mark_preset_dirty(cx);
+        });
         let qos_idx = params.qos.min(2) as usize;
         self.pub_qos.update(cx, |s, cx| {
             s.set_selected_index(Some(IndexPath::new(qos_idx)), window, cx)
@@ -218,7 +223,349 @@ impl ConnectionView {
         cx.notify();
     }
 
-    pub(super) fn render_publish_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn active_preset_name(&self, cx: &App) -> Option<String> {
+        let id = self.active_preset_id.as_ref()?;
+        self.with_app(cx, |app| {
+            app.presets
+                .iter()
+                .find(|p| &p.id == id)
+                .map(|p| p.name.clone())
+        })
+        .flatten()
+    }
+
+    fn has_v5_values(&self, cx: &App) -> bool {
+        !self.content_type.read(cx).value().trim().is_empty()
+            || !self.msg_expiry.read(cx).value().trim().is_empty()
+            || !self.response_topic.read(cx).value().trim().is_empty()
+            || !self.correlation_data.read(cx).value().trim().is_empty()
+            || !self.user_props.read(cx).pairs(cx).is_empty()
+    }
+
+    fn ensure_preset_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PresetPicker> {
+        if self.preset_picker.is_none() {
+            let view = cx.weak_entity();
+            self.preset_picker = Some(cx.new(|cx| PresetPicker::new(view, window, cx)));
+        }
+        self.preset_picker
+            .clone()
+            .expect("preset picker initialized")
+    }
+
+    /// 点 chip / 选择器行：dirty 时先确认放弃，clean 时直接套用。
+    pub(crate) fn request_apply_preset(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preset_dirty && self.active_preset_id.is_some() {
+            let name = self.active_preset_name(cx).unwrap_or_default();
+            let weak = cx.weak_entity();
+            let target = id.clone();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let weak = weak.clone();
+                let target = target.clone();
+                let name = name.clone();
+                alert
+                    .centered()
+                    .title(i18n::t("pub.preset_unsaved_title"))
+                    .description(i18n::tf("pub.preset_unsaved_desc", &[("name", &name)]))
+                    .button_props(
+                        DialogButtonProps::default()
+                            .show_cancel(true)
+                            .cancel_text(i18n::t("common.cancel"))
+                            .ok_text(i18n::t("pub.preset_discard_switch"))
+                            .ok_variant(ButtonVariant::Primary),
+                    )
+                    .on_ok(move |_, window, cx| {
+                        weak.update(cx, |view, cx| {
+                            view.apply_preset_by_id(&target, window, cx);
+                        })
+                        .ok();
+                        true
+                    })
+            });
+        } else {
+            self.apply_preset_by_id(&id, window, cx);
+        }
+    }
+
+    /// 把指定预设应用为当前文档，并记录最近使用时间。
+    pub(crate) fn apply_preset_by_id(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(params) = self
+            .with_app(cx, |app| {
+                app.presets
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.params.clone())
+            })
+            .flatten()
+        else {
+            return;
+        };
+        self.apply_publish_preset(&params, window, cx);
+        self.active_preset_id = Some(id.to_string());
+        self.preset_dirty = false;
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| {
+                app.touch_publish_preset(id);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// 把发布面板当前内容写回 active preset（不弹窗）。
+    pub(crate) fn update_active_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_preset_id.clone() else {
+            return;
+        };
+        let expiry_raw = self.msg_expiry.read(cx).value().to_string();
+        let params = self.collect_publish_params(cx);
+        if !expiry_raw.trim().is_empty() && params.message_expiry_interval.is_none() {
+            window.push_notification(Notification::warning(i18n::t("pub.expiry_invalid")), cx);
+            return;
+        }
+        let Some(name) = self.active_preset_name(cx) else {
+            return;
+        };
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| {
+                app.update_publish_preset(&id, params);
+                cx.notify();
+            });
+        }
+        self.preset_dirty = false;
+        window.push_notification(
+            Notification::success(i18n::tf("pub.preset_updated", &[("name", &name)])),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 打开「另存为」对话框；名称预填当前副本名或主题前 20 字。
+    pub(crate) fn open_save_preset_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expiry_raw = self.msg_expiry.read(cx).value().to_string();
+        let params = self.collect_publish_params(cx);
+        if !expiry_raw.trim().is_empty() && params.message_expiry_interval.is_none() {
+            window.push_notification(Notification::warning(i18n::t("pub.expiry_invalid")), cx);
+            return;
+        }
+        let presets = self
+            .with_app(cx, |app| app.presets.clone())
+            .unwrap_or_default();
+        let active_name = self
+            .active_preset_id
+            .as_ref()
+            .and_then(|id| presets.iter().find(|p| &p.id == id).map(|p| p.name.clone()));
+        let base = if let Some(name) = active_name {
+            i18n::tf("preset.copy_name", &[("name", &name)])
+        } else {
+            let topic = self.pub_topic.read(cx).value().to_string();
+            let t = topic.trim();
+            if t.is_empty() {
+                i18n::t("preset.default_name").to_string()
+            } else {
+                t.chars().take(20).collect()
+            }
+        };
+        let existing: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
+        let suggested = unique_name(&base, &existing);
+        self.preset_name
+            .update(cx, |s, cx| s.set_value(suggested, window, cx));
+        let view = cx.weak_entity();
+        save_preset_dialog::open(view, self.preset_name.clone(), params, presets, window, cx);
+    }
+
+    /// 保存对话框确认后落盘：新建或明确覆盖，并把结果设为 active。
+    pub(crate) fn commit_save_preset(
+        &mut self,
+        name: String,
+        params: PublishParams,
+        overwrite_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let mut active_id = None;
+        let mut overwritten = false;
+        app.update(cx, |app, cx| {
+            if let Some(id) = overwrite_id.as_deref()
+                && app.presets.iter().any(|p| p.id == id)
+            {
+                app.update_publish_preset(id, params.clone());
+                active_id = Some(id.to_string());
+                overwritten = true;
+            } else {
+                let mut preset = PublishPreset::new(name.clone(), params.clone());
+                preset.last_used_at = Some(chrono::Utc::now().timestamp_millis());
+                active_id = Some(preset.id.clone());
+                let mut presets = app.presets.clone();
+                presets.push(preset);
+                app.save_presets(presets);
+            }
+            cx.notify();
+        });
+        self.active_preset_id = active_id;
+        self.preset_dirty = false;
+        let msg = if overwritten {
+            i18n::tf("pub.preset_overwritten", &[("name", &name)])
+        } else {
+            i18n::t("pub.preset_saved").to_string()
+        };
+        window.push_notification(Notification::success(msg), cx);
+        cx.notify();
+    }
+
+    /// 消息详情入口：dirty 时先确认放弃，再载入发布面板。
+    pub(crate) fn request_use_record_in_publish(
+        &mut self,
+        record: MqttRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preset_dirty && self.active_preset_id.is_some() {
+            let name = self.active_preset_name(cx).unwrap_or_default();
+            let weak = cx.weak_entity();
+            let record = record.clone();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let weak = weak.clone();
+                let record = record.clone();
+                let name = name.clone();
+                alert
+                    .centered()
+                    .title(i18n::t("pub.preset_unsaved_title"))
+                    .description(i18n::tf("pub.preset_unsaved_load_desc", &[("name", &name)]))
+                    .button_props(
+                        DialogButtonProps::default()
+                            .show_cancel(true)
+                            .cancel_text(i18n::t("common.cancel"))
+                            .ok_text(i18n::t("pub.preset_discard_load"))
+                            .ok_variant(ButtonVariant::Primary),
+                    )
+                    .on_ok(move |_, window, cx| {
+                        weak.update(cx, |view, cx| {
+                            view.load_record_in_publish(record.clone(), window, cx);
+                        })
+                        .ok();
+                        true
+                    })
+            });
+        } else {
+            self.load_record_in_publish(record, window, cx);
+        }
+    }
+
+    /// 把消息内容载入发布面板：JSON 自动识别，二进制按 Base64/Hex。
+    fn load_record_in_publish(
+        &mut self,
+        record: MqttRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (payload, format) = if let Some(raw) = record.raw_bytes.as_ref() {
+            let format = match self.detail_format {
+                DetailFormat::Hex => PayloadFormat::Hex,
+                DetailFormat::Base64 => PayloadFormat::Base64,
+                _ => PayloadFormat::Base64,
+            };
+            let text = match format {
+                PayloadFormat::Hex => raw.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                _ => {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(raw)
+                }
+            };
+            (text, format)
+        } else {
+            let format = if serde_json::from_str::<serde_json::Value>(&record.payload).is_ok() {
+                PayloadFormat::Json
+            } else {
+                PayloadFormat::Plaintext
+            };
+            (record.payload.to_string(), format)
+        };
+
+        self.publish_collapsed = false;
+        self.pub_topic.update(cx, |s, cx| {
+            s.set_value(record.topic.to_string(), window, cx)
+        });
+        self.payload
+            .update(cx, |s, cx| s.set_value(payload, window, cx));
+        let fmt_idx = PayloadFormat::ALL
+            .iter()
+            .position(|f| *f == format)
+            .unwrap_or(0);
+        self.payload_format.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(fmt_idx)), window, cx)
+        });
+        let qos_idx = record.qos.min(2) as usize;
+        self.pub_qos.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(qos_idx)), window, cx)
+        });
+        self.retain = record.retain;
+        self.content_type.update(cx, |s, cx| {
+            s.set_value(record.content_type.clone().unwrap_or_default(), window, cx)
+        });
+        self.msg_expiry.update(cx, |s, cx| {
+            s.set_value(
+                record
+                    .message_expiry_interval
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.response_topic.update(cx, |s, cx| {
+            s.set_value(
+                record.response_topic.clone().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.correlation_data.update(cx, |s, cx| {
+            s.set_value(
+                record.correlation_data.clone().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        let user_properties = record.user_properties.as_ref();
+        self.user_props = cx.new(|cx| KvEditor::new("pub", user_properties, false, window, cx));
+        self._user_props_sub = cx.subscribe(&self.user_props, |this, _, _: &KvEditorEvent, cx| {
+            this.mark_preset_dirty(cx);
+        });
+        self.show_props = record.content_type.is_some()
+            || record.message_expiry_interval.is_some()
+            || record.response_topic.is_some()
+            || record.correlation_data.is_some()
+            || !user_properties.is_empty();
+        self.active_preset_id = None;
+        self.preset_dirty = false;
+        self.preset_picker_open = false;
+        self.sync_var_rows(window, cx);
+        window.push_notification(Notification::success(i18n::t("msg.loaded_to_publish")), cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_publish_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let pub_topic = self.pub_topic.clone();
         let payload = self.payload.clone();
         let pub_qos = self.pub_qos.clone();
@@ -237,6 +584,15 @@ impl ConnectionView {
         let presets = self
             .with_app(cx, |app| app.presets.clone())
             .unwrap_or_default();
+        // 预设可能在管理框里被删除：清掉失效的 active，避免脏状态挂在幽灵预设上
+        if let Some(id) = self.active_preset_id.as_ref()
+            && !presets.iter().any(|p| &p.id == id)
+        {
+            self.active_preset_id = None;
+            self.preset_dirty = false;
+        }
+        let active = self.active_preset_id.clone();
+        let has_v5 = is_v5 || self.has_v5_values(cx);
         let connected = self.engine.is_connected(&self.conn_id);
         // 当前提取到的占位符数量（仅用于提示，行构建在 sync_var_rows 完成）
         let var_count = extract_placeholder_keys(
@@ -253,6 +609,14 @@ impl ConnectionView {
             .px_3()
             .py_2()
             .gap_2();
+
+        if !presets.is_empty() {
+            card = card.child(self.render_preset_strip(window, &presets, active.as_deref(), cx));
+        }
+
+        let preset_entry = presets
+            .is_empty()
+            .then(|| self.render_preset_entry(window, cx).into_any_element());
 
         card = card.child(
             h_flex()
@@ -287,7 +651,7 @@ impl ConnectionView {
                         named_select(&payload_format, i18n::t("pub.payload_format")).small(),
                     ),
                 )
-                .child(self.render_preset_menu(presets, cx))
+                .when_some(preset_entry, |h, el| h.child(el))
                 .child({
                     // 变量注入开关：展开/收起内联绑定面板
                     let count = var_count;
@@ -324,12 +688,13 @@ impl ConnectionView {
                                 .accessibility_label(i18n::t("common.retain"))
                                 .on_change(cx.listener(|this, v, _, cx| {
                                     this.retain = *v;
+                                    this.mark_preset_dirty(cx);
                                     cx.notify();
                                 })),
                         )
                         .child(div().text_xs().child(i18n::t("common.retain"))),
                 )
-                .when(is_v5, |h| {
+                .when(has_v5, |h| {
                     h.child(
                         Button::new("toggle-props")
                             .icon(IconName::SlidersHorizontal)
@@ -388,268 +753,178 @@ impl ConnectionView {
             card = card.child(self.render_vars_panel(cx));
         }
 
-        if show_props && is_v5 {
-            card =
-                card.child(
-                    v_flex()
+        if show_props && has_v5 {
+            let mut panel = v_flex().gap_2().w_full();
+            if !is_v5 {
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(i18n::t("preset.v5_hint")),
+                );
+            }
+            panel = panel
+                .child(
+                    h_flex()
                         .gap_2()
                         .w_full()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .w_full()
-                                .child(div().w(px(220.)).child(field(
-                                    "Content-Type",
-                                    Input::new(&content_type).small(),
-                                )))
-                                .child(div().w(px(120.)).child(field(
-                                    i18n::t("pub.expiry_field"),
-                                    Input::new(&msg_expiry).small(),
-                                )))
-                                .child(div().flex_1().min_w(px(0.)).child(field(
-                                    "Response Topic",
-                                    Input::new(&response_topic).small(),
-                                )))
-                                .child(div().flex_1().min_w(px(0.)).child(field(
-                                    "Correlation Data",
-                                    Input::new(&correlation_data).small(),
-                                ))),
+                            div()
+                                .w(px(220.))
+                                .child(field("Content-Type", Input::new(&content_type).small())),
                         )
-                        .child(user_props.clone()),
-                );
+                        .child(div().w(px(120.)).child(field(
+                            i18n::t("pub.expiry_field"),
+                            Input::new(&msg_expiry).small(),
+                        )))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(field(
+                                "Response Topic",
+                                Input::new(&response_topic).small(),
+                            )),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).child(field(
+                            "Correlation Data",
+                            Input::new(&correlation_data).small(),
+                        ))),
+                )
+                .child(user_props.clone());
+            card = card.child(panel);
         }
         card
     }
 
-    /// 发布预设下拉：应用已有预设、保存当前、删除预设。
-    fn render_preset_menu(
-        &self,
-        presets: Vec<crate::model::PublishPreset>,
+    /// 发布栏顶部的最近使用 chip 条。
+    fn render_preset_strip(
+        &mut self,
+        window: &mut Window,
+        presets: &[PublishPreset],
+        active: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let weak_view = cx.weak_entity();
-        let preset_name = self.preset_name.clone();
-        let app_weak = self.app.clone();
-        let has = !presets.is_empty();
-        Button::new(SharedString::from(format!("preset-menu-{}", self.conn_id)))
-            .icon(IconName::Bookmark)
+        let dirty = self.preset_dirty;
+        let ordered = recent_presets(presets, active, 5);
+        let mut chips: Vec<gpui_kit::AnyElement> = Vec::new();
+        for p in &ordered {
+            let is_active = active == Some(p.id.as_str());
+            let is_dirty = is_active && dirty;
+            let id = p.id.clone();
+            let label = if is_dirty {
+                format!("{} •", short_name(&p.name, 10))
+            } else {
+                short_name(&p.name, 10)
+            };
+            let tooltip = if p.params.topic.trim().is_empty() {
+                p.name.clone()
+            } else {
+                format!("{}\n{}", p.name, p.params.topic)
+            };
+            let a11y = if is_dirty {
+                i18n::tf("pub.preset_dirty_a11y", &[("name", &p.name)])
+            } else {
+                p.name.clone()
+            };
+            let button = Button::new(SharedString::from(format!("preset-chip-{}", p.id)))
+                .label(label)
+                .ghost()
+                .xsmall()
+                .when(is_active, |b| b.selected(true))
+                .tooltip(tooltip)
+                .accessibility_label(a11y)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.preset_picker_open = false;
+                    cx.notify();
+                    this.request_apply_preset(id.clone(), window, cx);
+                }));
+            chips.push(button.into_any_element());
+            if is_dirty {
+                let update = Button::new("preset-update")
+                    .icon(IconName::Check)
+                    .label(i18n::t("pub.preset_update_short"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip(i18n::tf("pub.preset_update_tip", &[("name", &p.name)]))
+                    .accessibility_label(i18n::tf("pub.preset_update_tip", &[("name", &p.name)]))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.update_active_preset(window, cx)),
+                    );
+                chips.push(update.into_any_element());
+            }
+        }
+        let count = presets.len();
+        let all_trigger = Button::new(SharedString::from(format!("preset-all-{}", self.conn_id)))
+            .icon(IconName::ChevronDown)
+            .label(i18n::tf("pub.preset_all", &[("n", &count.to_string())]))
             .ghost()
-            .small()
+            .xsmall()
             .tooltip(i18n::t("pub.preset_menu"))
-            .accessibility_label(i18n::t("pub.preset_menu"))
-            .dropdown_menu(move |mut menu, window, cx| {
-                // 应用预设
-                for p in &presets {
-                    let weak = weak_view.clone();
-                    let params = p.params.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(SharedString::from(p.name.clone())).on_click(
-                            move |_ev, window, cx| {
-                                if let Some(view) = weak.upgrade() {
-                                    view.update(cx, |view, cx| {
-                                        view.apply_publish_preset(&params, window, cx);
-                                    });
-                                }
-                            },
-                        ),
-                    );
-                }
-                if has {
-                    menu = menu.separator();
-                }
-                // 保存当前
-                let weak_save = weak_view.clone();
-                let name_input = preset_name.clone();
-                menu = menu.item(PopupMenuItem::new(i18n::t("pub.save_preset")).on_click(
-                    move |_ev, window, cx| {
-                        if let Some(view) = weak_save.upgrade() {
-                            view.update(cx, |view, cx| {
-                                view.open_save_preset_dialog(window, cx, name_input.clone());
-                            });
-                        }
-                    },
-                ));
-                // 打开预设管理对话框（新建 / 编辑 / 删除）
-                let manage_app = app_weak.clone();
-                menu = menu.item(PopupMenuItem::new(i18n::t("pub.manage_presets")).on_click(
-                    move |_ev, window, cx| {
-                        if let Some(app) = manage_app.upgrade() {
-                            crate::ui::dialogs::presets_dialog::open(app, window, cx);
-                        }
-                    },
-                ));
-                // 删除子菜单
-                if has {
-                    let weak_del = weak_view.clone();
-                    let del_presets = presets.clone();
-                    menu = menu.submenu(
-                        i18n::t("pub.delete_title"),
-                        window,
-                        cx,
-                        move |submenu, _window, _cx| {
-                            let mut submenu = submenu;
-                            for p in &del_presets {
-                                let weak2 = weak_del.clone();
-                                let id = p.id.clone();
-                                let name = p.name.clone();
-                                let label = i18n::tf("pub.delete_item", &[("name", &p.name)]);
-                                submenu = submenu.item(
-                                    PopupMenuItem::new(SharedString::from(label)).on_click(
-                                        move |_ev, window, cx| {
-                                            // 预设删除不可撤销，先弹二次确认
-                                            let weak = weak2.clone();
-                                            let pid = id.clone();
-                                            let pname = name.clone();
-                                            window.open_alert_dialog(cx, move |alert, _, _| {
-                                                let weak = weak.clone();
-                                                let pid = pid.clone();
-                                                alert
-                                                    .centered()
-                                                    .title(i18n::t("pub.delete_title"))
-                                                    .description(i18n::tf(
-                                                        "pub.delete_confirm",
-                                                        &[("name", &pname)],
-                                                    ))
-                                                    .button_props(
-                                                        DialogButtonProps::default()
-                                                            .show_cancel(true)
-                                                            .cancel_text(i18n::t("common.cancel"))
-                                                            .ok_text(i18n::t("common.delete"))
-                                                            .ok_variant(ButtonVariant::Danger),
-                                                    )
-                                                    .on_ok(move |_, _, cx| {
-                                                        weak.update(cx, |view, cx| {
-                                                            if let Some(app) = view.app.upgrade() {
-                                                                app.update(cx, |app, cx| {
-                                                                    app.delete_publish_preset(&pid);
-                                                                    cx.notify();
-                                                                });
-                                                            }
-                                                            cx.notify();
-                                                        })
-                                                        .ok();
-                                                        true
-                                                    })
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            submenu
-                        },
-                    );
-                }
-                menu
-            })
+            .accessibility_label(i18n::t("pub.preset_menu"));
+        chips.push(
+            self.render_preset_popover(window, all_trigger, cx)
+                .into_any_element(),
+        );
+        h_flex()
+            .w_full()
+            .gap_1()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(i18n::t("pub.presets")),
+            )
+            .children(chips)
     }
 
-    /// 打开"保存为预设"命名对话框，保存当前发布参数。
-    fn open_save_preset_dialog(
+    /// 0 个预设时的入口按钮 + 空态选择器。
+    fn render_preset_entry(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        name_input: Entity<InputState>,
-    ) {
-        // 预填默认名
-        let topic = self.pub_topic.read(cx).value().to_string();
-        let default_name = if topic.is_empty() {
-            i18n::t("preset.default_name").to_string()
-        } else {
-            topic.chars().take(20).collect()
-        };
-        name_input.update(cx, |s, cx| s.set_value(default_name, window, cx));
+    ) -> impl IntoElement {
+        let trigger = Button::new(SharedString::from(format!("preset-open-{}", self.conn_id)))
+            .icon(IconName::Bookmark)
+            .label(i18n::t("pub.presets"))
+            .ghost()
+            .small()
+            .tooltip(i18n::t("pub.preset_menu"))
+            .accessibility_label(i18n::t("pub.preset_menu"));
+        self.render_preset_popover(window, trigger, cx)
+    }
 
-        let weak = cx.weak_entity();
-        let name_for_ok = name_input.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .w(px(420.))
-                .title(i18n::t("pub.save_title"))
-                .child(v_flex().gap_3().child(crate::ui::widgets::field(
-                    i18n::t("aliyun.preset_name"),
-                    Input::new(&name_for_ok),
-                )))
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .w_full()
-                        .child(
-                            Button::new("preset-save-cancel")
-                                .label(i18n::t("common.cancel"))
-                                .outline()
-                                .on_click(move |_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("preset-save-ok")
-                                .label(i18n::t("common.save"))
-                                .primary()
-                                .on_click({
-                                    let name_input = name_for_ok.clone();
-                                    let weak = weak.clone();
-                                    move |_ev, window, cx| {
-                                        let name = name_input.read(cx).value().trim().to_string();
-                                        if name.is_empty() {
-                                            window.push_notification(
-                                                Notification::warning(i18n::t(
-                                                    "pub.preset_name_required",
-                                                )),
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        // 复用 do_publish 的过期秒数校验：输入了但解析不出即拒绝
-                                        let params = weak
-                                            .read_with(cx, |view, cx| {
-                                                let expiry_raw =
-                                                    view.msg_expiry.read(cx).value().to_string();
-                                                (view.collect_publish_params(cx), expiry_raw)
-                                            })
-                                            .ok();
-                                        if let (Some(view), Some((params, expiry_raw))) =
-                                            (weak.upgrade(), params)
-                                        {
-                                            if !expiry_raw.trim().is_empty()
-                                                && params.message_expiry_interval.is_none()
-                                            {
-                                                window.push_notification(
-                                                    Notification::warning(i18n::t(
-                                                        "pub.expiry_invalid",
-                                                    )),
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            if let Some(app) = view.read(cx).app.upgrade() {
-                                                // 同名即覆盖，提示语区分以明确发生了什么
-                                                let existed = app
-                                                    .read(cx)
-                                                    .presets
-                                                    .iter()
-                                                    .any(|p| p.name == name);
-                                                app.update(cx, |app, cx| {
-                                                    app.upsert_publish_preset(name.clone(), params);
-                                                    cx.notify();
-                                                });
-                                                let msg = if existed {
-                                                    i18n::tf(
-                                                        "pub.preset_overwritten",
-                                                        &[("name", &name)],
-                                                    )
-                                                } else {
-                                                    i18n::t("pub.preset_saved").to_string()
-                                                };
-                                                window.push_notification(
-                                                    Notification::success(msg),
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        ),
-                )
-        });
+    /// 可搜索选择器浮层；触发按钮由调用方给出。
+    fn render_preset_popover(
+        &mut self,
+        window: &mut Window,
+        trigger: Button,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let picker = self.ensure_preset_picker(window, cx);
+        let weak_view = cx.weak_entity();
+        let picker_for_content = picker.clone();
+        let picker_for_open = picker.clone();
+        Popover::new(SharedString::from(format!(
+            "preset-picker-{}",
+            self.conn_id
+        )))
+        .anchor(gpui_kit::Anchor::BottomLeft)
+        .w(px(360.))
+        .open(self.preset_picker_open)
+        .on_open_change(move |open, window, cx| {
+            if let Some(view) = weak_view.upgrade() {
+                view.update(cx, |view, cx| {
+                    view.preset_picker_open = *open;
+                    cx.notify();
+                });
+            }
+            if *open {
+                picker_for_open.update(cx, |picker, cx| {
+                    picker.reset_for_open(window, cx);
+                    picker.focus_search(window, cx);
+                });
+            }
+        })
+        .content(move |_, _, _| picker_for_content.clone())
+        .trigger(trigger)
     }
 }

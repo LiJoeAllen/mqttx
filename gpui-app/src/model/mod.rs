@@ -159,6 +159,7 @@ mod tests {
             id: "p1".into(),
             name: "报警".into(),
             connection_id: Some("c1".into()),
+            last_used_at: Some(1_700_000_000_000),
             params: PublishParams {
                 topic: "alarm/{{device}}".into(),
                 payload: "6869".into(),
@@ -178,12 +179,30 @@ mod tests {
         assert_eq!(back.params.payload_format, PayloadFormat::Hex);
         assert_eq!(back.params.qos, 1);
         assert!(back.params.retain);
+        assert_eq!(back.last_used_at, Some(1_700_000_000_000));
         assert_eq!(
             back.params.content_type.as_deref(),
             Some("application/json")
         );
         assert_eq!(back.params.user_properties.len(), 1);
         assert!(back.params.raw_bytes.is_none());
+    }
+
+    // 旧 presets.json 没有 last_used_at，必须仍然可读
+    #[test]
+    fn publish_preset_without_last_used_at_loads() {
+        let json = r#"{
+            "id": "p1",
+            "name": "旧预设",
+            "topic": "legacy/topic",
+            "payload": "hello",
+            "payload_format": "plaintext",
+            "qos": 0,
+            "retain": false
+        }"#;
+        let back: PublishPreset = serde_json::from_str(json).unwrap();
+        assert_eq!(back.last_used_at, None);
+        assert_eq!(back.params.topic, "legacy/topic");
     }
 
     #[test]

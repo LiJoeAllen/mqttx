@@ -16,6 +16,7 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::SelectEvent;
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -34,11 +35,12 @@ use crate::mqtt::MqttEngine;
 use crate::ui::app::MqttXApp;
 use crate::ui::i18n;
 use crate::ui::widgets::{
-    KvEditor, OptionDelegate, make_select, refresh_placeholder, refresh_select,
+    KvEditor, KvEditorEvent, OptionDelegate, make_select, refresh_placeholder, refresh_select,
     refresh_textarea_placeholder,
 };
 
 mod messages;
+pub(crate) mod presets;
 mod publish;
 mod subscribe;
 mod util;
@@ -224,6 +226,18 @@ pub struct ConnectionView {
 
     // 预设
     preset_name: Entity<InputState>,
+    /// 当前绑定到发布面板的预设 id；None = 草稿未绑定预设
+    active_preset_id: Option<String>,
+    /// 当前预设被修改、尚未写回
+    preset_dirty: bool,
+    /// 发布栏选择器实体（首次渲染时创建）
+    preset_picker: Option<Entity<presets::PresetPicker>>,
+    /// 选择器浮层是否打开
+    preset_picker_open: bool,
+    /// 发布字段变更订阅：任一字段变化即置 dirty
+    _preset_subs: Vec<InputSubscription>,
+    /// 用户属性编辑器重建后需要重新订阅
+    _user_props_sub: InputSubscription,
 
     // 发布面板内联变量绑定
     /// 「变量」小节展开状态（仅在提取到占位符时渲染整节）
@@ -278,8 +292,11 @@ impl ConnectionView {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let split_state = cx.new(|_| ResizableState::default());
         let detail_focus = cx.focus_handle();
+        let _user_props_sub = cx.subscribe(&user_props, |this, _, _: &KvEditorEvent, cx| {
+            this.mark_preset_dirty(cx);
+        });
 
-        let this = Self {
+        let mut this = Self {
             conn_id,
             app,
             engine,
@@ -322,9 +339,49 @@ impl ConnectionView {
             detail_focus,
             _filter_sub,
             preset_name,
+            active_preset_id: None,
+            preset_dirty: false,
+            preset_picker: None,
+            preset_picker_open: false,
+            _preset_subs: Vec::new(),
+            _user_props_sub,
             show_vars: true,
             var_rows: Vec::new(),
         };
+        let mut preset_subs = Vec::new();
+        preset_subs.push(
+            cx.subscribe(&this.pub_topic, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.mark_preset_dirty(cx);
+                }
+            }),
+        );
+        preset_subs.push(cx.subscribe(&this.payload, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.mark_preset_dirty(cx);
+            }
+        }));
+        for entity in [
+            &this.content_type,
+            &this.msg_expiry,
+            &this.response_topic,
+            &this.correlation_data,
+        ] {
+            preset_subs.push(cx.subscribe(entity, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.mark_preset_dirty(cx);
+                }
+            }));
+        }
+        preset_subs.push(cx.subscribe(
+            &this.pub_qos,
+            |this, _, _: &SelectEvent<OptionDelegate>, cx| this.mark_preset_dirty(cx),
+        ));
+        preset_subs.push(cx.subscribe(
+            &this.payload_format,
+            |this, _, _: &SelectEvent<OptionDelegate>, cx| this.mark_preset_dirty(cx),
+        ));
+        this._preset_subs = preset_subs;
         // 注意：此处不能读取 App——页签创建发生在 MqttXApp 的 update 闭包内，
         // 读取会 panic。初始重建延迟到首次渲染（见 render_messages）。
         this
@@ -332,6 +389,14 @@ impl ConnectionView {
 
     fn with_app<R>(&self, cx: &App, f: impl FnOnce(&MqttXApp) -> R) -> Option<R> {
         self.app.upgrade().map(|a| f(a.read(cx)))
+    }
+
+    /// 发布字段变化：只有绑定预设时才需要显示 dirty。
+    fn mark_preset_dirty(&mut self, cx: &mut Context<Self>) {
+        if self.active_preset_id.is_some() && !self.preset_dirty {
+            self.preset_dirty = true;
+            cx.notify();
+        }
     }
 
     fn config(&self, cx: &App) -> Option<ConnectionConfig> {
@@ -360,7 +425,7 @@ impl ConnectionView {
 }
 
 impl Render for ConnectionView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.panel;
         v_flex()
             .size_full()
@@ -414,7 +479,7 @@ impl Render for ConnectionView {
             .child(if self.publish_collapsed {
                 self.render_publish_rail(cx).into_any_element()
             } else {
-                self.render_publish_bar(cx).into_any_element()
+                self.render_publish_bar(window, cx).into_any_element()
             })
     }
 }

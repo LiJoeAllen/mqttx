@@ -36,6 +36,7 @@ pub(super) fn render_detail(
 
     // ── 头部：主题 + 复制主题 + 关闭 ──────────────────────────────────────
     let topic = record.topic.to_string();
+    let record_for_use = record.clone();
     let header = h_flex()
         .h_9()
         .px_2()
@@ -53,6 +54,18 @@ pub(super) fn render_detail(
                 .font_semibold()
                 .font_family(mono.clone())
                 .child(record.topic.to_string()),
+        )
+        .child(
+            Button::new(SharedString::from(format!("detail-use-{seq}")))
+                .icon(IconName::SendHorizontal)
+                .ghost()
+                .xsmall()
+                .tooltip(i18n::t("msg.use_in_publish"))
+                .accessibility_label(i18n::t("msg.use_in_publish"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.request_use_record_in_publish(record_for_use.clone(), window, cx);
+                })),
         )
         .child(
             Button::new(SharedString::from(format!("detail-copy-topic-{seq}")))
