@@ -416,7 +416,7 @@ begin
   RemoveData := CmdLineParamExists('/REMOVEDATA');
   if (not UninstallSilent) and (not RemoveData) then
     RemoveData := SuppressibleMsgBox(CustomMessage('DeleteDataPrompt'),
-      'MQTTX-GPUI', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+      'MQTTX-GPUI', MB_YESNO, IDNO) = IDYES;
   Result := True;
 end;
 
