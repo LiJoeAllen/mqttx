@@ -137,8 +137,9 @@ jobs:
         run: cargo build --release -p mqttx-desktop --target ${{ matrix.target }}
 
       # 安装器脚本引用的 languages\ChineseSimplified.isl 依赖 Inno Setup 6.5.0+，
-      # ArchitecturesAllowed=x64compatible 需 6.3+。choco 装的是最新稳定版，这里再断言
-      # 一次版本，让陈旧镜像在编译前就报错，而不是卡在编译中途。
+      # ArchitecturesAllowed=x64compatible 需 6.3+。choco 安装的是最新稳定版；
+      # ISCC.exe 没有可读的 ProductVersion 资源（读到 0.0.0.0），因此不做运行时
+      # 版本断言，改由下面的产物名断言兜住真正的约定风险。
       - name: Install Inno Setup
         if: matrix.os == 'windows-latest'
         run: choco install innosetup --no-progress -y
@@ -147,8 +148,6 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          $v = [version](Get-Item $iscc).VersionInfo.ProductVersion
-          if ($v -lt [version]'6.5') { throw "Inno Setup >= 6.5 required, found $v" }
           # meta 输出的 version 是 tag（v1.2.6），而 .iss 的 OutputBaseFilename 自身
           # 已带前缀 `mqttx-v{...}`。把带 v 的 tag 直接传进去会产出 `mqttx-vv1.2.6-...`，
           # 与后续 Stage 步骤的约定名对不上，Windows job 直接失败。
