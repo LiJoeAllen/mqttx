@@ -119,22 +119,34 @@ impl Backend {
     fn connection_status(&self, id: &str) -> std::result::Result<AgentStatus, AgentError> {
         match self {
             Self::Bridge { .. } => {
-                let statuses: Statuses = self.with_bridge(
-                    "connections.status",
+                // 桥接端按选择器解析后以规范 UUID 回传状态：先解析规范 id 再查，
+                // 否则用「连接名」查询会因为 id 不匹配而误报 not_found。
+                let detail: ConnectionDetail = self.with_bridge(
+                    "connections.get",
                     json!({ "id": id }),
                     Duration::from_secs(5),
                 )?;
-                statuses
-                    .statuses
-                    .into_iter()
-                    .find(|s| s.connection_id == id)
-                    .ok_or_else(|| AgentError::not_found(format!("connection {id} not found")))
+                self.bridge_status(&detail.connection.id)
             }
             Self::Headless(session) => {
                 let cfg = resolve_headless(session, id)?;
                 Ok(session.status(&cfg.id))
             }
         }
+    }
+
+    /// 按规范 id 查询桥接状态（不做选择器解析）。
+    fn bridge_status(&self, canonical_id: &str) -> std::result::Result<AgentStatus, AgentError> {
+        let statuses: Statuses = self.with_bridge(
+            "connections.status",
+            json!({ "id": canonical_id }),
+            Duration::from_secs(5),
+        )?;
+        statuses
+            .statuses
+            .into_iter()
+            .find(|s| s.connection_id == canonical_id)
+            .ok_or_else(|| AgentError::not_found(format!("connection {canonical_id} not found")))
     }
 
     fn all_statuses(&self) -> std::result::Result<Vec<AgentStatus>, AgentError> {
@@ -536,7 +548,8 @@ fn dispatch_tool(
             }
             let args: Args = parse_args(args)?;
             let connection = backend.get_connection(&args.connection_id)?;
-            let status = backend.connection_status(&args.connection_id)?;
+            // 拿到规范 id 再查状态，避免桥接模式下按名称二次解析。
+            let status = backend.connection_status(&connection.id)?;
             Ok(json!({ "connection": connection, "status": status }))
         }
         "connect" => {
@@ -883,8 +896,38 @@ fn publish_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::io::Cursor;
+    use std::sync::Arc;
+
+    use mqttx_core::agent::{BridgeHandler, BridgeServer};
+
+    use super::*;
+
+    fn full_connection_json(id: &str) -> Value {
+        json!({
+            "id": id,
+            "name": "my-name",
+            "host": "broker.example.com",
+            "port": 1883,
+            "path": "",
+            "transport": "tcp",
+            "protocol": "mqtt5",
+            "client_id": "client-1",
+            "username": "alice",
+            "has_password": false,
+            "clean_start": true,
+            "keep_alive": 60,
+            "session_expiry_interval": 0,
+            "auto_connect": false,
+            "auto_reconnect": true,
+            "auto_resubscribe": true,
+            "group": null,
+            "created_at": 0,
+            "last_will": false,
+            "ssl_ignore_ca": false,
+            "has_client_cert": false
+        })
+    }
 
     // 通过临时 headless 会话测试无 broker 依赖的工具（app_info / list_connections）。
     fn headless_backend() -> Backend {
@@ -948,5 +991,36 @@ mod tests {
         let response: Value =
             serde_json::from_str(std::str::from_utf8(&output).unwrap().trim()).unwrap();
         assert_eq!(response["error"]["code"], -32700);
+    }
+
+    // GUI 桥接按选择器解析后以规范 UUID 回传状态；MCP 必须先解析规范 id
+    // 再查状态，否则用「连接名」查询会 not_found（headless 模式不受影响）。
+    #[test]
+    fn bridge_connection_status_resolves_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp-bridge.json");
+        let handler: Arc<dyn BridgeHandler> =
+            Arc::new(|method: &str, _params: Value| match method {
+                "connections.get" => Ok(json!({
+                    "connection": full_connection_json("uuid-1"),
+                    "status": {"connection_id": "uuid-1", "status": "connected", "error": null}
+                })),
+                "connections.status" => Ok(json!({
+                    "statuses": [{"connection_id": "uuid-1", "status": "connected", "error": null}]
+                })),
+                other => Err(AgentError::not_found(format!("unknown method {other}"))),
+            });
+        let _server = BridgeServer::start(file, "test".into(), handler).unwrap();
+        let storage = Storage::at(dir.path().to_path_buf());
+        let backend = Backend::Bridge { storage };
+
+        let status = backend.connection_status("统一台湾").unwrap();
+        assert_eq!(status.connection_id, "uuid-1");
+        assert_eq!(status.status, "connected");
+
+        let connection = backend.get_connection("统一台湾").unwrap();
+        assert_eq!(connection.id, "uuid-1");
+        let by_canonical = backend.connection_status(&connection.id).unwrap();
+        assert_eq!(by_canonical.status, "connected");
     }
 }
