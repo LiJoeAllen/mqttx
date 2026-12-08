@@ -146,11 +146,12 @@ impl BridgeHandler for Handler {
                         status: status_name(snap.status).to_string(),
                         error: snap.error,
                     })),
-                    None => Err(AgentError::timeout(format!(
-                        "disconnect of {} did not complete within {}s",
-                        plan.id,
-                        timeout.as_secs()
-                    ))),
+                    // 从未连接过：close 不产生事件，按已断开成功返回。
+                    None => Ok(json!(AgentStatus {
+                        connection_id: plan.id,
+                        status: "disconnected".into(),
+                        error: None,
+                    })),
                 }
             }
             "subscriptions.list" => {
