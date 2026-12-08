@@ -206,7 +206,7 @@ pub(super) fn spawn_v5_loop(
     max_reconnect_times: u32,
 ) {
     #![allow(clippy::too_many_arguments)]
-    let runtime = engine.runtime.handle().clone();
+    let runtime = engine.runtime_handle();
     runtime.spawn(async move {
         let mut first_connect = true;
         // 已执行的重连次数，用于 max_reconnect_times（0=无限）限流

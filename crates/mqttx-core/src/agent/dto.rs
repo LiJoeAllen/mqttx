@@ -2,8 +2,6 @@
 //!
 //! 所有结构都只使用 serde 可序列化类型，桌面桥接与 CLI/MCP 共用。
 
-use std::sync::Arc;
-
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
@@ -238,7 +236,7 @@ pub struct AppInfo {
 }
 
 /// 发布请求（桥接 RPC / MCP `publish` 的共享参数）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishRequest {
     pub connection_id: String,
     pub topic: String,
@@ -315,7 +313,7 @@ impl PublishRequest {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscribeRequest {
     pub connection_id: String,
     pub topic: String,
@@ -364,7 +362,7 @@ impl SubscribeRequest {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadMessagesRequest {
     pub connection_id: String,
     #[serde(default)]
@@ -377,7 +375,7 @@ pub struct ReadMessagesRequest {
     pub topic_filter: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitMessagesRequest {
     #[serde(flatten)]
     pub read: ReadMessagesRequest,
@@ -401,6 +399,8 @@ pub fn build_message_page(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn sample_config() -> ConnectionConfig {

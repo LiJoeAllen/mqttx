@@ -98,7 +98,8 @@ struct ConnHandle {
 }
 
 pub struct MqttEngine {
-    runtime: tokio::runtime::Runtime,
+    /// CLI 退出时可显式 shutdown；GUI 进程存活期间保持 Some。
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
     conns: Mutex<HashMap<String, ConnHandle>>,
     /// 下一次 connect 使用的代数
     next_generation: AtomicU64,
@@ -204,7 +205,7 @@ impl MqttEngine {
             .build()
             .expect("创建 tokio runtime 失败");
         Arc::new(Self {
-            runtime,
+            runtime: Mutex::new(Some(runtime)),
             conns: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
             topics: Mutex::new(HashMap::new()),
@@ -251,6 +252,37 @@ impl MqttEngine {
 
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 在引擎 runtime 上调度任务；runtime 已 shutdown 时静默丢弃。
+    fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let rt = self.runtime.lock().unwrap();
+        if let Some(rt) = rt.as_ref() {
+            rt.spawn(future);
+        }
+    }
+
+    /// 事件循环需要的 runtime handle（仅在 runtime 存活期间调用）。
+    pub(crate) fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("engine runtime is shut down")
+            .handle()
+            .clone()
+    }
+
+    /// 显式关闭 runtime。CLI 无头会话在退出前调用，避免 runtime 被
+    /// 异步任务在 worker 线程里 drop（tokio 会 panic）。
+    pub fn shutdown(&self) {
+        let runtime = self.runtime.lock().unwrap().take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_timeout(Duration::from_millis(500));
+        }
     }
 
     /// 投递事件到 UI 线程。
@@ -301,7 +333,7 @@ impl MqttEngine {
                     }
                 } else {
                     let tx = self.tx.clone();
-                    self.runtime.spawn(async move {
+                    self.spawn(async move {
                         let _ = tx.send(ev).await;
                     });
                 }
@@ -383,7 +415,7 @@ impl MqttEngine {
         );
 
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let auto_reconnect = cfg.auto_reconnect;
             let max_reconnect_times = cfg.max_reconnect_times;
             // build 含证书/CA 文件读取等阻塞 IO，放 spawn_blocking，
@@ -484,7 +516,7 @@ impl MqttEngine {
             let _ = h.cancel_tx.send(true);
             let connected = h.connected.clone();
             // 发送 MQTT DISCONNECT 报文后丢弃客户端（建连未完成时无需发送）
-            self.runtime.spawn(async move {
+            self.spawn(async move {
                 match h.client {
                     Some(ClientKind::V5(c)) => {
                         let _ = c.disconnect().await;
@@ -519,7 +551,7 @@ impl MqttEngine {
 
     pub fn publish(self: &Arc<Self>, connection_id: String, params: PublishParams) {
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let _ = engine.publish_inner(connection_id, params, false).await;
         });
     }
@@ -532,7 +564,7 @@ impl MqttEngine {
     ) -> TrackResult {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let _ = tx.send(engine.publish_inner(connection_id, params, true).await);
         });
         rx
@@ -674,7 +706,7 @@ impl MqttEngine {
         opts: SubscribeOptions,
     ) {
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let _ = engine
                 .subscribe_with_options_inner(connection_id, sub, opts, None)
                 .await;
@@ -690,7 +722,7 @@ impl MqttEngine {
     ) -> TrackResult {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let _ = engine
                 .subscribe_with_options_inner(connection_id, sub, opts, Some(tx))
                 .await;
@@ -810,7 +842,7 @@ impl MqttEngine {
 
     pub fn unsubscribe(self: &Arc<Self>, connection_id: String, topic: String) {
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let _ = engine.unsubscribe_inner(connection_id, topic, false).await;
         });
     }
@@ -823,7 +855,7 @@ impl MqttEngine {
     ) -> TrackResult {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let engine = Arc::clone(self);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let _ = tx.send(engine.unsubscribe_inner(connection_id, topic, true).await);
         });
         rx
@@ -902,7 +934,7 @@ impl MqttEngine {
         f: impl FnOnce() -> T + Send + 'static,
     ) -> smol::channel::Receiver<T> {
         let (tx, rx) = smol::channel::bounded(1);
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             if let Ok(value) = tokio::task::spawn_blocking(f).await {
                 let _ = tx.send(value).await;
             }
@@ -914,7 +946,7 @@ impl MqttEngine {
     /// 但通道容量为 1 时未消费的触发会合并（try_send 满 → 静默丢弃），
     /// 接收方以自身的 dirty 标志判断是否还有待写数据。
     pub fn schedule_debounced(&self, delay: Duration, tx: smol::channel::Sender<()>) {
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = tx.try_send(());
         });
@@ -944,7 +976,7 @@ impl MqttEngine {
     ) -> smol::channel::Receiver<Result<(), String>> {
         let (tx, rx) = smol::channel::bounded(1);
         let secs = u64::from(cfg.connection_timeout_secs.clamp(1, 30));
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(secs), async {
                 test_handshake(&cfg).await
             })
@@ -1074,6 +1106,7 @@ mod tests {
             Some(ConnectionStatus::Connecting)
         );
         engine.close_all();
+        engine.shutdown();
     }
 
     #[test]
@@ -1088,6 +1121,7 @@ mod tests {
         assert!(!engine.conns.lock().unwrap().is_empty());
         engine.close_all();
         assert!(engine.conns.lock().unwrap().is_empty());
+        engine.shutdown();
     }
 
     #[test]

@@ -9,5 +9,7 @@ pub mod error;
 pub mod server;
 pub mod wire;
 
+pub use client::BridgeClient;
 pub use dto::*;
 pub use error::AgentError;
+pub use server::{BridgeHandler, BridgeServer};

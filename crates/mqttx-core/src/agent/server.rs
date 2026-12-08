@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use super::AgentError;
 use super::wire::{
-    BRIDGE_FILE_NAME, BRIDGE_PROTOCOL_NAME, BRIDGE_PROTOCOL_VERSION, BridgeInfo,
-    HANDSHAKE_MAX_BYTES, HandshakeMessage, MAX_FRAME_BYTES, RpcRequest, RpcResponse,
-    constant_time_eq, handshake_mac, read_frame, write_frame,
+    BRIDGE_PROTOCOL_NAME, BRIDGE_PROTOCOL_VERSION, BridgeInfo, HANDSHAKE_MAX_BYTES,
+    HandshakeMessage, MAX_FRAME_BYTES, RpcRequest, RpcResponse, constant_time_eq, handshake_mac,
+    read_frame, write_frame,
 };
 
 /// 桥接请求处理器。GUI 侧把请求转成主线程命令并等待结果；
@@ -372,6 +372,7 @@ fn remove_own_bridge_file(path: &Path, info: &BridgeInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::wire::BRIDGE_FILE_NAME;
 
     #[test]
     fn server_writes_and_removes_bridge_file() {
