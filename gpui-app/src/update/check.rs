@@ -497,6 +497,29 @@ mod tests {
         assert!(name.ends_with(".7z"));
     }
 
+    /// CLI 归档以 `mqttx-cli-v...` 命名，绝不能被 OTA 误选为主程序资产。
+    #[test]
+    fn pick_assets_ignores_cli_archives() {
+        let triple = platform_triple();
+        let bin = if cfg!(windows) { "mqttx.exe" } else { "mqttx" };
+        let base = format!("mqttx-v1.5.0-{triple}-{bin}");
+        let cli = format!("mqttx-cli-v1.5.0-{triple}.zip");
+        let rel = serde_json::json!({
+            "tag_name": "v1.5.0",
+            "assets": [
+                {"name": cli, "size": 1, "browser_download_url": "https://x/cli.zip"},
+                {"name": format!("{cli}.sha256"), "size": 1,
+                 "browser_download_url": "https://x/cli.zip.sha256"},
+                {"name": format!("{base}.7z"), "size": 1,
+                 "browser_download_url": "https://x/main.7z"},
+                {"name": format!("{base}.7z.sha256"), "size": 1,
+                 "browser_download_url": "https://x/main.7z.sha256"}
+            ]
+        });
+        let (name, ..) = pick_assets_with_mode(&rel, InstallMode::Portable).unwrap();
+        assert_eq!(name, format!("{base}.7z"));
+    }
+
     /// 重定向路径的 URL 构造：Gitee 页面与 GitHub 同构，按约定拼下载与侧车地址。
     #[test]
     fn update_info_from_tag_builds_convention_urls() {

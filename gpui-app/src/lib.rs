@@ -25,6 +25,7 @@ pub fn init_themes(cx: &mut gpui_kit::App) {
 
 pub use mqttx_core::{aliyun, model, mqtt, store};
 
+pub(crate) mod bridge;
 pub mod platform;
 pub mod sysmon;
 pub mod ui;

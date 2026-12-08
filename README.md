@@ -226,7 +226,7 @@ Windows 提供 Inno Setup 安装包（`mqttx-v<ver>-x86_64-pc-windows-msvc-setup
 - **安装**：以当前用户身份安装到 `%LOCALAPPDATA%\Programs\MQTTX-GPUI`，全程无需
   管理员权限 / UAC；开始菜单新建 `MQTTX-GPUI` 文件夹，其中是 `MQTTX-GPUI.lnk`
   （快捷方式名和文件夹名都不带版本号），「应用和功能」里显示为
-  `MQTTX-GPUI <版本>`（取 `Cargo.toml` 的版本）。
+  `MQTTX-GPUI <版本>`（取根 `Cargo.toml` 的 `[workspace.package] version`）。
   安装身份独立于官方 Electron MQTTX，二者可并存、互不覆盖；便携版与安装版共用
   数据目录 `%APPDATA%\MQTTX-GPUI`，切换形态不丢连接与设置。
 - **迁移提示**：安装器只管理 `%LOCALAPPDATA%\Programs\MQTTX-GPUI` 下的文件。
@@ -239,11 +239,60 @@ Windows 提供 Inno Setup 安装包（`mqttx-v<ver>-x86_64-pc-windows-msvc-setup
   交互式卸载会询问是否同时删除数据；静默卸载可加 `/REMOVEDATA`
   （如 `unins000.exe /VERYSILENT /REMOVEDATA`）彻底删除 `%APPDATA%\MQTTX-GPUI`。
 - **本地构建安装器**：需 Inno Setup >= 6.5；先
-  `cargo build --release -p mqttx-desktop`，再执行
-  `ISCC.exe /DMyAppVersion=<ver> /DBinaryPath=<mqttx.exe 绝对路径> /DSetupOutputDir=<输出目录> gpui-app\installer\mqttx.iss`。
+  `cargo build --release -p mqttx-desktop -p mqttx-cli`，再执行
+  `ISCC.exe /DMyAppVersion=<ver> /DBinaryPath=<mqttx.exe 绝对路径> /DCliBinaryPath=<mqttx-cli.exe 绝对路径> /DSetupOutputDir=<输出目录> gpui-app\installer\mqttx.iss`。
   `/DMyAppVersion` 要传**不带 `v` 前缀**的裸版本号（如 `1.2.6`，不是 tag `v1.2.6`）：
   脚本的 `OutputBaseFilename` 自带 `mqttx-v` 前缀，多一个 `v` 会得到
   `mqttx-vv1.2.6-...setup.exe`，客户端按约定名找不到该资产。
+
+## 命令行与 MCP
+
+随安装包提供同目录的 `mqttx-cli.exe`（不修改 PATH）；也可从 Release 的
+`mqttx-cli-v<ver>-<triple>.zip`（Windows）/ `.tar.gz`（Linux/macOS）单独解压使用。
+它复用桌面端的数据目录与已保存连接，密码、CA/证书/私钥路径**不会**出现在 CLI/MCP
+输出中。
+
+```bash
+mqttx-cli connections                     # 不需要 GUI
+mqttx-cli connect "Local Broker"          # 需要 GUI 桥接
+mqttx-cli status "Local Broker"
+mqttx-cli sub "Local Broker" -t 'sensors/#' --json
+mqttx-cli pub "Local Broker" -t sensors/temp -m '{"v":21.5}' --qos 1
+```
+
+- `pub`/`sub` 默认优先走运行中的 GUI（共享连接、消息环形缓冲与订阅），GUI 不在时
+  自动退回无头会话；`--headless` / `--bridge` 可强制指定。无头会话会在 client id
+  后追加 `-cli-<6hex>`，不会踢掉桌面端会话。
+- CLI/MCP 的订阅是**会话内**的，不写入 GUI 的订阅列表；需要长期保留请在 GUI 中创建。
+  订阅在断线重连后会自动恢复。
+- 退出码：`0` 成功、`2` 用法错误、`3` 连接不存在/参数非法、`4` 桥接不可用、
+  `5` broker/操作失败（含超时）、`6` 内部错误、`130` Ctrl-C。
+
+### MCP
+
+在 GUI「设置」中打开 **MCP / CLI bridge**（默认关闭）。桥接只监听 `127.0.0.1` 的
+随机端口，每次启动生成一次性令牌，写入 `<数据目录>/mcp-bridge.json`（Unix 权限
+`0600`）；关闭应用或关闭开关会删除该文件。MCP 客户端示例：
+
+```json
+{
+  "mcpServers": {
+    "mqttx": {
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Programs\\MQTTX-GPUI\\mqttx-cli.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`mqttx-cli mcp` 启动时探测桥接：可用则所有工具走 GUI；不可用则整场会话使用无头
+MQTT 会话（`--headless` 强制无头，`--bridge` 强制桥接并在缺失时失败）。工具包括
+`list_connections`、`get_connection`、`connect`、`disconnect`、`connection_status`、
+`subscribe`、`unsubscribe`、`list_subscriptions`、`publish`、`read_messages`、
+`wait_for_message`、`get_app_info`。
+
+注意：GUI 的 OTA 只替换 `mqttx.exe`；`mqttx-cli.exe` 需随 Setup.exe 升级或下载新的
+CLI 归档。
 
 ## 与 Tauri 版本的差异
 

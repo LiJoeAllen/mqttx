@@ -94,6 +94,9 @@ pub struct AppSettings {
     /// 是否自动检查更新（占位，暂不实现更新）
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    /// 是否启用本机 CLI/MCP 桥接（仅监听 127.0.0.1）
+    #[serde(default)]
+    pub mcp_bridge_enabled: bool,
 }
 
 fn default_max_messages() -> usize {
@@ -113,7 +116,31 @@ impl Default for AppSettings {
             max_messages: default_max_messages(),
             show_millis: true,
             auto_check_update: true,
+            mcp_bridge_enabled: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_keep_bridge_disabled() {
+        let settings: AppSettings = serde_json::from_str(r#"{"max_messages": 1000}"#).unwrap();
+        assert!(!settings.mcp_bridge_enabled);
+        assert_eq!(settings.max_messages, 1000);
+    }
+
+    #[test]
+    fn bridge_toggle_roundtrips() {
+        let settings = AppSettings {
+            mcp_bridge_enabled: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(back.mcp_bridge_enabled);
     }
 }
 

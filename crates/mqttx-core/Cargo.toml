@@ -1,6 +1,6 @@
 [package]
 name = "mqttx-core"
-version = "1.4.0"
+version.workspace = true
 edition.workspace = true
 description = "MQTTX 核心库：数据模型、持久化、MQTT 引擎与 i18n"
 license = "Apache-2.0"

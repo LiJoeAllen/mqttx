@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use mqttx_core::agent::{
     AgentError, AgentStatus, MessagePage, ReadMessagesRequest, SubscribeRequest,
-    WaitMessagesRequest, build_message_page, connection_summary, status_summary,
+    WaitMessagesRequest, connection_summary, read_messages_from_ring, status_summary,
     subscription_summary,
 };
 use mqttx_core::model::{
     ConnectionConfig, ConnectionStatus, Direction, MessageRing, MqttRecord, PublishParams,
-    SubscribeOptions, Subscription, retained_payload, topic_matches,
+    SubscribeOptions, Subscription, retained_payload,
 };
 use mqttx_core::mqtt::{EngineEvent, MqttEngine, TrackResult};
 use mqttx_core::store::Storage;
@@ -43,26 +43,18 @@ impl HeadlessSession {
         let next_seq = Arc::new(AtomicU64::new(1));
 
         let pump = {
-            let engine = Arc::downgrade(&engine);
-            let stop = Arc::clone(&stop);
-            let rings = Arc::clone(&rings);
-            let transient = Arc::clone(&transient);
-            let auto_subs = Arc::clone(&auto_subs);
-            let next_seq = Arc::clone(&next_seq);
+            let ctx = PumpContext {
+                engine: Arc::downgrade(&engine),
+                stop: Arc::clone(&stop),
+                rings: Arc::clone(&rings),
+                transient: Arc::clone(&transient),
+                auto_subs: Arc::clone(&auto_subs),
+                next_seq: Arc::clone(&next_seq),
+                max_messages,
+            };
             thread::Builder::new()
                 .name("mqttx-cli-events".into())
-                .spawn(move || {
-                    pump_events(
-                        rx,
-                        engine,
-                        stop,
-                        rings,
-                        transient,
-                        auto_subs,
-                        next_seq,
-                        max_messages,
-                    );
-                })
+                .spawn(move || pump_events(rx, ctx))
                 .expect("spawn CLI event pump")
         };
 
@@ -128,7 +120,13 @@ impl HeadlessSession {
             self.auto_subs.lock().unwrap().insert(id.to_string(), subs);
         }
 
-        self.engine.connect(cfg);
+        match self.engine.status(id) {
+            Some(snap) if snap.status == ConnectionStatus::Connected => return Ok(self.status(id)),
+            Some(snap) if snap.status == ConnectionStatus::Connecting => {
+                // 已在建连：等待，不要重复 connect。
+            }
+            _ => self.engine.connect(cfg),
+        }
         match self.engine.wait_status(id, timeout) {
             Some(snap) if snap.status == ConnectionStatus::Connected => Ok(self.status(id)),
             Some(snap) if snap.status == ConnectionStatus::Error => Err(AgentError::broker_error(
@@ -246,8 +244,6 @@ impl HeadlessSession {
     }
 
     pub fn read_messages(&self, req: &ReadMessagesRequest) -> Result<MessagePage, AgentError> {
-        let direction = parse_direction(req.direction.as_deref())?;
-        let limit = req.limit.unwrap_or(50).clamp(1, 1000);
         let rings = self.rings.lock().unwrap();
         let Some(ring) = rings.get(&req.connection_id) else {
             return Ok(MessagePage {
@@ -257,30 +253,7 @@ impl HeadlessSession {
                 timed_out: false,
             });
         };
-        let mut selected: Vec<&MqttRecord> = ring
-            .iter()
-            .filter(|r| match req.since_seq {
-                Some(seq) => r.seq > seq,
-                None => true,
-            })
-            .filter(|r| direction.is_none_or(|d| r.direction == d))
-            .filter(|r| {
-                req.topic_filter
-                    .as_deref()
-                    .is_none_or(|f| topic_matches(f, &r.topic))
-            })
-            .collect();
-        if req.since_seq.is_none() && selected.len() > limit {
-            selected = selected.split_off(selected.len() - limit);
-        } else if selected.len() > limit {
-            selected.truncate(limit);
-        }
-        Ok(build_message_page(
-            &selected,
-            ring.first_seq(),
-            ring.last_seq(),
-            false,
-        ))
+        read_messages_from_ring(ring, req)
     }
 
     pub fn wait_for_message(&self, req: &WaitMessagesRequest) -> Result<MessagePage, AgentError> {
@@ -323,8 +296,7 @@ impl Drop for HeadlessSession {
     }
 }
 
-fn pump_events(
-    rx: smol::channel::Receiver<EngineEvent>,
+struct PumpContext {
     engine: Weak<MqttEngine>,
     stop: Arc<AtomicBool>,
     rings: Arc<Mutex<HashMap<String, MessageRing>>>,
@@ -332,19 +304,21 @@ fn pump_events(
     auto_subs: Arc<Mutex<HashMap<String, Vec<Subscription>>>>,
     next_seq: Arc<AtomicU64>,
     max_messages: usize,
-) {
-    while !stop.load(Ordering::SeqCst) {
+}
+
+fn pump_events(rx: smol::channel::Receiver<EngineEvent>, ctx: PumpContext) {
+    while !ctx.stop.load(Ordering::SeqCst) {
         let Ok(event) = rx.recv_blocking() else {
             break;
         };
         match event {
             EngineEvent::Message(mut record) => {
-                record.seq = next_seq.fetch_add(1, Ordering::Relaxed);
-                let mut rings = rings.lock().unwrap();
+                record.seq = ctx.next_seq.fetch_add(1, Ordering::Relaxed);
+                let mut rings = ctx.rings.lock().unwrap();
                 rings
                     .entry(record.connection_id.to_string())
-                    .or_insert_with(|| MessageRing::new(max_messages))
-                    .push(record, max_messages);
+                    .or_insert_with(|| MessageRing::new(ctx.max_messages))
+                    .push(record, ctx.max_messages);
             }
             EngineEvent::Published {
                 connection_id,
@@ -360,7 +334,7 @@ fn pump_events(
             } => {
                 let (payload, raw_bytes, payload_truncated) = retained_payload(&payload);
                 let record = MqttRecord {
-                    seq: next_seq.fetch_add(1, Ordering::Relaxed),
+                    seq: ctx.next_seq.fetch_add(1, Ordering::Relaxed),
                     connection_id: Arc::from(connection_id.as_str()),
                     direction: Direction::Published,
                     topic: Arc::from(topic.as_str()),
@@ -378,25 +352,25 @@ fn pump_events(
                     raw_bytes,
                     preview: Arc::from(""),
                 };
-                let mut rings = rings.lock().unwrap();
+                let mut rings = ctx.rings.lock().unwrap();
                 rings
                     .entry(connection_id)
-                    .or_insert_with(|| MessageRing::new(max_messages))
-                    .push(record, max_messages);
+                    .or_insert_with(|| MessageRing::new(ctx.max_messages))
+                    .push(record, ctx.max_messages);
             }
             EngineEvent::Status {
                 connection_id,
                 status: ConnectionStatus::Connected,
                 ..
             } => {
-                let Some(engine) = engine.upgrade() else {
+                let Some(engine) = ctx.engine.upgrade() else {
                     break;
                 };
                 let mut subs = Vec::new();
-                if let Some(list) = auto_subs.lock().unwrap().get(&connection_id) {
+                if let Some(list) = ctx.auto_subs.lock().unwrap().get(&connection_id) {
                     subs.extend(list.iter().cloned());
                 }
-                if let Some(list) = transient.lock().unwrap().get(&connection_id) {
+                if let Some(list) = ctx.transient.lock().unwrap().get(&connection_id) {
                     subs.extend(list.iter().cloned());
                 }
                 for sub in subs {
@@ -424,15 +398,4 @@ fn wait_track(rx: TrackResult, timeout: Duration) -> Result<(), AgentError> {
 
 fn timeout_from(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000))
-}
-
-fn parse_direction(value: Option<&str>) -> Result<Option<Direction>, AgentError> {
-    match value.unwrap_or("all") {
-        "all" => Ok(None),
-        "received" => Ok(Some(Direction::Received)),
-        "published" => Ok(Some(Direction::Published)),
-        other => Err(AgentError::invalid_params(format!(
-            "direction must be all, received or published (got {other})"
-        ))),
-    }
 }

@@ -102,7 +102,8 @@ fn v5_tracked_ops_roundtrip() {
 
     assert!(
         pump(&rx, Duration::from_secs(10), |ev| match ev {
-            EngineEvent::Message(m) => &*m.topic == topic && &*m.payload == "hello-tracked",
+            EngineEvent::Message(m) =>
+                m.topic.as_ref() == topic && m.payload.as_ref() == "hello-tracked",
             _ => false,
         }),
         "未收到自己发布的消息（tracked 回环失败）"

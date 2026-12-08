@@ -4561,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "mqttx-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4577,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "mqttx-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "mqttx-desktop"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4612,6 +4612,7 @@ dependencies = [
  "mqttx-core",
  "raw-window-handle",
  "rfd",
+ "rumqttc-v5-next",
  "rust-i18n",
  "sentry",
  "serde",
@@ -4619,6 +4620,7 @@ dependencies = [
  "sevenz-rust",
  "sha2 0.11.1",
  "smol",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "ureq",

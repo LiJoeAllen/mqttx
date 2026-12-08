@@ -3,7 +3,7 @@
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::{h_flex, notification::Notification};
-use gpui_kit::{App, Context, Window, div, px};
+use gpui_kit::{Context, Window, div, px};
 
 use crate::aliyun::AliyunPreset;
 use crate::model::{
@@ -262,7 +262,12 @@ impl MqttXApp {
         self.storage.save_aliyun(&self.aliyun_presets);
     }
 
-    pub fn save_settings(&mut self, settings: AppSettings, window: &mut Window, cx: &mut App) {
+    pub fn save_settings(
+        &mut self,
+        settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 主题按预设分派："linear" 走外观模式（跟随系统/浅/深），官方捆绑
         // 预设整包应用（自带明暗，apply_config 连 mode 一起生效）；
         // 预设应用失败（未注册/被移除）时回退外观模式
@@ -304,6 +309,19 @@ impl MqttXApp {
         }
         self.settings = settings;
         self.storage.save_settings(&self.settings);
+        // 桥接开关即时生效：开启失败则回退设置，避免“显示已开启但实际没监听”。
+        if self.settings.mcp_bridge_enabled {
+            if let Err(e) = self.start_bridge(cx) {
+                self.settings.mcp_bridge_enabled = false;
+                self.storage.save_settings(&self.settings);
+                window.push_notification(
+                    Notification::error(i18n::tf("settings.mcp_bridge_failed", &[("e", &e)])),
+                    cx,
+                );
+            }
+        } else {
+            self.stop_bridge();
+        }
         // 预设切换/主题变更后强制整窗重画，避免未损坏区域滞留旧主题像素
         window.refresh();
     }

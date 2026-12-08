@@ -32,46 +32,8 @@ pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T> {
 }
 
 pub fn resolve_connection(storage: &Storage, selector: &str) -> Result<ConnectionConfig> {
-    let connections = storage.load_connections();
-    if let Some(cfg) = connections.iter().find(|c| c.id == selector) {
-        return Ok(cfg.clone());
-    }
-    let exact: Vec<&ConnectionConfig> = connections.iter().filter(|c| c.name == selector).collect();
-    if exact.len() == 1 {
-        return Ok(exact[0].clone());
-    }
-    if exact.len() > 1 {
-        let ids: Vec<&str> = exact.iter().map(|c| c.id.as_str()).collect();
-        return Err(CliError::new(
-            "invalid_params",
-            format!(
-                "connection name {selector:?} is ambiguous; use one of the ids: {}",
-                ids.join(", ")
-            ),
-        ));
-    }
-    let folded = selector.to_lowercase();
-    let ci: Vec<&ConnectionConfig> = connections
-        .iter()
-        .filter(|c| c.name.to_lowercase() == folded)
-        .collect();
-    if ci.len() == 1 {
-        return Ok(ci[0].clone());
-    }
-    if ci.len() > 1 {
-        let ids: Vec<&str> = ci.iter().map(|c| c.id.as_str()).collect();
-        return Err(CliError::new(
-            "invalid_params",
-            format!(
-                "connection name {selector:?} is ambiguous; use one of the ids: {}",
-                ids.join(", ")
-            ),
-        ));
-    }
-    Err(CliError::new(
-        "not_found",
-        format!("connection {selector:?} not found in MQTTX data directory"),
-    ))
+    mqttx_core::agent::resolve_connection(&storage.load_connections(), selector)
+        .map_err(CliError::from_agent)
 }
 
 pub fn status_list(value: Value) -> Result<Vec<AgentStatus>> {

@@ -1,6 +1,6 @@
 [package]
 name = "mqttx-desktop"
-version = "1.4.0"
+version.workspace = true
 edition.workspace = true
 description = "MQTT X —— 基于 GPUI 的跨平台 MQTT 调试客户端"
 license = "Apache-2.0"
@@ -58,6 +58,11 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# examples/flood.rs 直接驱动 rumqttc，保留独立开发依赖。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+rumqttc = { package = "rumqttc-v5-next", version = "0.34", features = ["websocket"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 # 嵌入窗口图标（gpui 从 exe 资源 ID 1 加载，缺失则任务栏显示默认图标）

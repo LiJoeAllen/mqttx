@@ -418,7 +418,7 @@ fn serve<R: BufRead, W: Write>(input: &mut R, output: &mut W, backend: &mut Back
             continue;
         };
         let response = match request.method.as_str() {
-            "initialize" => Ok(initialize_response()),
+            "initialize" => Ok(initialize_response(&request.params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "tools/call" => call_tool(backend, request.params),
@@ -436,9 +436,19 @@ fn serve<R: BufRead, W: Write>(input: &mut R, output: &mut W, backend: &mut Back
     }
 }
 
-fn initialize_response() -> Value {
+fn initialize_response(params: &Value) -> Value {
+    const SUPPORTED: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("2025-06-18");
+    let version = if SUPPORTED.contains(&requested) {
+        requested
+    } else {
+        "2025-06-18"
+    };
     json!({
-        "protocolVersion": "2025-06-18",
+        "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": {
             "name": "mqttx",

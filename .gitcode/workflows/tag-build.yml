@@ -52,19 +52,19 @@ jobs:
           git-fetch-with-cli = true
           EOF
 
-      # 版本双真源校验：tag 必须与 gpui-app/Cargo.toml 一致（ATOMGIT_REF 形如
+      # 版本双真源校验：tag 必须与 Cargo.toml 一致（ATOMGIT_REF 形如
       # refs/tags/v1.2.1）。镜像上提前拦截，避免带病 tag 同步到 GitHub 才在
       # release.yml 里失败。
       - name: Verify tag matches Cargo.toml version
         run: |
           tag="${ATOMGIT_REF#refs/tags/}"
-          cargo_ver="$(grep -m1 '^version' gpui-app/Cargo.toml | cut -d'"' -f2)"
+          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           if [ -z "$cargo_ver" ]; then
-            echo "::error::无法从 gpui-app/Cargo.toml 解析版本号"
+            echo "::error::无法从 Cargo.toml 解析版本号"
             exit 1
           fi
           if [ "v${cargo_ver}" != "$tag" ]; then
-            echo "::error::tag(${tag}) 与 gpui-app/Cargo.toml(v${cargo_ver}) 不一致"
+            echo "::error::tag(${tag}) 与 Cargo.toml(v${cargo_ver}) 不一致"
             exit 1
           fi
           echo "版本一致：${tag}"
@@ -76,7 +76,7 @@ jobs:
 
       - name: Stage artifact
         run: |
-          ver="$(grep -m1 '^version' gpui-app/Cargo.toml | cut -d'"' -f2)"
+          ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           name="mqttx-v${ver}-x86_64-unknown-linux-gnu-mqttx"
           # 四件套与 GitHub publish / Gitee tag-build 同款约定（7z 单条目，
           # 内部文件名=裸二进制名，客户端解压后按此名校验安装）

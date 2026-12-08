@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::AgentError;
 use crate::model::{
-    ConnectionConfig, ConnectionStatus, Direction, MqttRecord, PayloadFormat, ProtocolVersion,
-    PublishParams, Subscription, TransportKind,
+    ConnectionConfig, ConnectionStatus, Direction, MessageRing, MqttRecord, PayloadFormat,
+    ProtocolVersion, PublishParams, Subscription, TransportKind, topic_matches,
 };
 use crate::mqtt::StatusSnapshot;
 
@@ -397,6 +397,94 @@ pub fn build_message_page(
     }
 }
 
+/// CLI / GUI 共用的连接选择器：id 优先，其次精确名称，再次唯一大小写不敏感匹配。
+pub fn resolve_connection(
+    connections: &[ConnectionConfig],
+    selector: &str,
+) -> Result<ConnectionConfig, AgentError> {
+    if let Some(cfg) = connections.iter().find(|c| c.id == selector) {
+        return Ok(cfg.clone());
+    }
+    let exact: Vec<&ConnectionConfig> = connections.iter().filter(|c| c.name == selector).collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].clone());
+    }
+    if exact.len() > 1 {
+        return Err(AgentError::invalid_params(format!(
+            "connection name {selector:?} is ambiguous; use one of the ids: {}",
+            exact
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let folded = selector.to_lowercase();
+    let ci: Vec<&ConnectionConfig> = connections
+        .iter()
+        .filter(|c| c.name.to_lowercase() == folded)
+        .collect();
+    if ci.len() == 1 {
+        return Ok(ci[0].clone());
+    }
+    if ci.len() > 1 {
+        return Err(AgentError::invalid_params(format!(
+            "connection name {selector:?} is ambiguous; use one of the ids: {}",
+            ci.iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Err(AgentError::not_found(format!(
+        "connection {selector:?} not found"
+    )))
+}
+
+/// 从消息环形缓冲读取一页；`since_seq` 为空时返回最近 `limit` 条。
+pub fn read_messages_from_ring(
+    ring: &MessageRing,
+    req: &ReadMessagesRequest,
+) -> Result<MessagePage, AgentError> {
+    let direction = parse_direction(req.direction.as_deref())?;
+    let limit = req.limit.unwrap_or(50).clamp(1, 1000);
+    let mut selected: Vec<&MqttRecord> = ring
+        .iter()
+        .filter(|r| match req.since_seq {
+            Some(seq) => r.seq > seq,
+            None => true,
+        })
+        .filter(|r| direction.is_none_or(|d| r.direction == d))
+        .filter(|r| {
+            req.topic_filter
+                .as_deref()
+                .is_none_or(|f| topic_matches(f, &r.topic))
+        })
+        .collect();
+    if req.since_seq.is_none() && selected.len() > limit {
+        selected = selected.split_off(selected.len() - limit);
+    } else if selected.len() > limit {
+        selected.truncate(limit);
+    }
+    Ok(build_message_page(
+        &selected,
+        ring.first_seq(),
+        ring.last_seq(),
+        false,
+    ))
+}
+
+fn parse_direction(value: Option<&str>) -> Result<Option<Direction>, AgentError> {
+    match value.unwrap_or("all") {
+        "all" => Ok(None),
+        "received" => Ok(Some(Direction::Received)),
+        "published" => Ok(Some(Direction::Published)),
+        other => Err(AgentError::invalid_params(format!(
+            "direction must be all, received or published (got {other})"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -530,5 +618,19 @@ mod tests {
         let s = status_summary("c1", None);
         assert_eq!(s.status, "disconnected");
         assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn resolve_connection_prefers_id_and_rejects_ambiguous_names() {
+        let mut a = ConnectionConfig::new();
+        a.id = "a".into();
+        a.name = "dup".into();
+        let mut b = ConnectionConfig::new();
+        b.id = "b".into();
+        b.name = "dup".into();
+        let connections = vec![a.clone(), b.clone()];
+        assert_eq!(resolve_connection(&connections, "a").unwrap().id, "a");
+        assert!(resolve_connection(&connections, "dup").is_err());
+        assert!(resolve_connection(&connections, "missing").is_err());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mqttx-cli"
-version = "1.4.0"
+version.workspace = true
 edition.workspace = true
 description = "MQTTX 命令行与 MCP 服务器"
 license = "Apache-2.0"

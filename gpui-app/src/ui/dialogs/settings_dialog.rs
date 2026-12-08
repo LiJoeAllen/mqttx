@@ -77,6 +77,7 @@ struct SettingsDialog {
     max_messages: Entity<InputState>,
     show_millis: bool,
     auto_check_update: bool,
+    mcp_bridge_enabled: bool,
     data_dir: PathBuf,
     log_dir: PathBuf,
     update: UpdateUi,
@@ -124,6 +125,7 @@ impl SettingsDialog {
             }),
             show_millis: initial.show_millis,
             auto_check_update: initial.auto_check_update,
+            mcp_bridge_enabled: initial.mcp_bridge_enabled,
             data_dir,
             log_dir,
             update: UpdateUi::Idle,
@@ -430,6 +432,7 @@ impl SettingsDialog {
             max_messages,
             show_millis: self.show_millis,
             auto_check_update: self.auto_check_update,
+            mcp_bridge_enabled: self.mcp_bridge_enabled,
         })
     }
 }
@@ -514,6 +517,32 @@ impl Render for SettingsDialog {
                             .accessibility_label(i18n::t("settings.auto_update"))
                             .on_change(cx.listener(|this, v, _, cx| {
                                 this.auto_check_update = *v;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_sm().child(i18n::t("settings.mcp_bridge")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(i18n::t("settings.mcp_bridge_desc")),
+                            ),
+                    )
+                    .child(
+                        Switch::new("mcp-bridge")
+                            .checked(self.mcp_bridge_enabled)
+                            .accessibility_label(i18n::t("settings.mcp_bridge"))
+                            .on_change(cx.listener(|this, v, _, cx| {
+                                this.mcp_bridge_enabled = *v;
                                 cx.notify();
                             })),
                     ),

@@ -31,18 +31,18 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-      # 版本双真源校验：tag 必须与 gpui-app/Cargo.toml 一致。否则新包装完仍自报旧
-      # 版本号，客户端表现为"每次都提示同一个更新"，装多少次都消不掉。
+      # 版本双真源校验：tag 必须与 workspace 根 Cargo.toml 的 version 一致。
+      # 否则新包装完仍自报旧版本号，客户端表现为"每次都提示同一个更新"。
       - name: Verify tag matches Cargo.toml version
         run: |
           tag="${GITHUB_REF_NAME}"
-          cargo_ver="$(grep -m1 '^version' gpui-app/Cargo.toml | cut -d'"' -f2)"
+          cargo_ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           if [ -z "$cargo_ver" ]; then
-            echo "::error::无法从 gpui-app/Cargo.toml 解析版本号"
+            echo "::error::无法从根 Cargo.toml 解析版本号"
             exit 1
           fi
           if [ "v${cargo_ver}" != "$tag" ]; then
-            echo "::error::tag(${tag}) 与 gpui-app/Cargo.toml(v${cargo_ver}) 不一致：请先 bump 版本再打 tag"
+            echo "::error::tag(${tag}) 与根 Cargo.toml(v${cargo_ver}) 不一致：请先 bump 版本再打 tag"
             exit 1
           fi
           echo "版本一致：${tag}"
@@ -64,7 +64,7 @@ jobs:
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev
       # --tests：让 tests/engine_live.rs 参与编译（#[ignore] 只跳过执行，不跳过编译）
       - name: Unit tests
-        run: cargo test -p mqttx-desktop --lib --tests
+        run: cargo test --workspace --lib --tests
 
   # ─── 静态质量闸门 ───────────────────────────────────────────
   # 格式与 lint 独立成 job：打 tag 前任何手写脚本/补丁造成的漂移在 CI 直接拦截，
@@ -100,12 +100,15 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: mqttx
+            cli_asset: mqttx-cli
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             asset: mqttx.exe
+            cli_asset: mqttx-cli.exe
             target: x86_64-pc-windows-msvc
           - os: macos-latest
             asset: mqttx
+            cli_asset: mqttx-cli
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
@@ -134,7 +137,9 @@ jobs:
           fi
 
       - name: Build
-        run: cargo build --release -p mqttx-desktop --target ${{ matrix.target }}
+        run: |
+          cargo build --release -p mqttx-desktop --target ${{ matrix.target }}
+          cargo build --release -p mqttx-cli --target ${{ matrix.target }}
 
       # 安装器脚本引用的 languages\ChineseSimplified.isl 依赖 Inno Setup 6.5.0+，
       # ArchitecturesAllowed=x64compatible 需 6.3+。choco 安装的是最新稳定版；
@@ -155,6 +160,7 @@ jobs:
           $appVer = $tag.TrimStart('v')
           & $iscc /DMyAppVersion=$appVer `
             /DBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx.exe" `
+            /DCliBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx-cli.exe" `
             /DSetupOutputDir="$env:GITHUB_WORKSPACE\dist-setup" `
             "$env:GITHUB_WORKSPACE\gpui-app\installer\mqttx.iss"
 
@@ -173,6 +179,28 @@ jobs:
             shasum -a 256 "$dst" > "$dst.sha256"
           fi
           echo "ASSET_DIR=$out" >> "$GITHUB_ENV"
+
+      # CLI 独立归档：命名以 mqttx-cli-v 开头，不会命中 publish 的
+      # `mqttx-${VER}-*` 7z 循环，OTA 资产契约保持不变。
+      - name: Stage CLI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="dist-${{ matrix.target }}"
+          ver="${{ needs.meta.outputs.version }}"
+          src="target/${{ matrix.target }}/release/${{ matrix.cli_asset }}"
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            dst="$out/mqttx-cli-${ver}-${{ matrix.target }}.zip"
+            powershell -NoProfile -Command "Compress-Archive -Path '$src' -DestinationPath '$dst' -Force"
+          else
+            dst="$out/mqttx-cli-${ver}-${{ matrix.target }}.tar.gz"
+            tar -czf "$dst" -C "$(dirname "$src")" "$(basename "$src")"
+          fi
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$dst" > "$dst.sha256"
+          else
+            shasum -a 256 "$dst" > "$dst.sha256"
+          fi
 
       # Setup.exe 与裸二进制同落 dist-<target>，随 upload-artifact 一起上传、随 publish
       # 一起发布；侧车 .sha256 让客户端校验安装包后再静默升级。

@@ -21,7 +21,7 @@
 #
 # 平台限制（踩坑记录，详见 master-ci.yml 头注释）：
 #   - Gitee Go 没有暴露"当前 tag 名"的系统变量（GITEE_BRANCH 只给分支），
-#     所以版本号直接从 gpui-app/Cargo.toml 解析（单一真源）；
+#     所以版本号直接从 Cargo.toml 解析（单一真源）；
 #     tag 与 Cargo.toml 的一致性校验由 GitHub Actions 在正式发布时把守。
 #   - Gitee v5 API 事实（2026-11 实测）：创建 Release 必须带 target_commitish
 #     （校验强制要求，tag 已存在时值被忽略）；Release 即建即发布（draft 参数
@@ -72,9 +72,9 @@ stages:
               [net]
               git-fetch-with-cli = true
               EOF
-              ver="$(grep -m1 '^version' gpui-app/Cargo.toml | cut -d'"' -f2)"
+              ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
               if [ -z "$ver" ]; then
-                echo "无法从 gpui-app/Cargo.toml 解析版本号" >&2
+                echo "无法从 Cargo.toml 解析版本号" >&2
                 exit 1
               fi
               echo "版本：v${ver}"
@@ -108,7 +108,7 @@ stages:
                 echo "未配置流水线参数 GITEE_TOKEN，跳过 Gitee Release 发布"
                 exit 0
               fi
-              ver="$(grep -m1 '^version' gpui-app/Cargo.toml | cut -d'"' -f2)"
+              ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
               tag="v${ver}"
               api="https://gitee.com/api/v5/repos/LiJoeAllen/mqttx/releases"
               # 幂等：不存在则创建（正文归本流水线所有），已存在则 PATCH

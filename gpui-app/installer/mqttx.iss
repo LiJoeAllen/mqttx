@@ -5,6 +5,9 @@
 #ifndef BinaryPath
 #define BinaryPath "..\target\release\mqttx.exe"
 #endif
+#ifndef CliBinaryPath
+#define CliBinaryPath "..\target\release\mqttx-cli.exe"
+#endif
 #ifndef SetupOutputDir
 #define SetupOutputDir "dist-setup"
 #endif
@@ -46,6 +49,7 @@ chinesesimplified.DeleteDataPrompt=是否同时删除连接与设置数据？
 
 [Files]
 Source: "{#BinaryPath}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#CliBinaryPath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\mqttx.exe"

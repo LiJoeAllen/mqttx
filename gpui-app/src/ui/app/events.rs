@@ -199,17 +199,29 @@ impl MqttXApp {
         else {
             return;
         };
-        if !config.auto_resubscribe {
-            return;
+        if config.auto_resubscribe {
+            let subs: Vec<Subscription> = self
+                .subscriptions
+                .iter()
+                .filter(|s| s.connection_id == connection_id)
+                .filter(|s| s.enabled)
+                .cloned()
+                .collect();
+            for sub in subs {
+                let opts = SubscribeOptions::from(&sub);
+                self.engine
+                    .subscribe_with_options(connection_id.to_string(), sub, opts);
+            }
         }
-        let subs: Vec<Subscription> = self
-            .subscriptions
+        // CLI/MCP 会话内订阅不落盘，但重连后仍需恢复；否则网络抖动一次
+        // 就会让正在等待消息的 agent 静默失联。
+        let agent_subs: Vec<Subscription> = self
+            .agent_subs
             .iter()
-            .filter(|s| s.connection_id == connection_id)
-            .filter(|s| s.enabled)
+            .filter(|s| s.connection_id == connection_id && s.enabled)
             .cloned()
             .collect();
-        for sub in subs {
+        for sub in agent_subs {
             let opts = SubscribeOptions::from(&sub);
             self.engine
                 .subscribe_with_options(connection_id.to_string(), sub, opts);

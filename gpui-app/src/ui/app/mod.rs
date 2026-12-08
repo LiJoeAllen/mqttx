@@ -153,6 +153,10 @@ pub struct MqttXApp {
     _bounds_obs: gpui_kit::Subscription,
     /// 窗口帧落盘防抖泵
     _bounds_pump: gpui_kit::Task<()>,
+    /// 本机 CLI/MCP 桥接运行时（设置开启时存在）
+    pub(crate) bridge: Option<crate::bridge::BridgeRuntime>,
+    /// CLI/MCP 会话内订阅：不落盘，重连时随 on_connected 恢复
+    pub(crate) agent_subs: Vec<Subscription>,
 }
 
 impl MqttXApp {
@@ -588,6 +592,20 @@ impl MqttXApp {
             });
         });
 
+        // 设置开启时延迟到实体构造后启动桥接：start_bridge 需要 cx.entity()。
+        if settings.mcp_bridge_enabled {
+            cx.defer_in(window, |app, window, cx| {
+                if let Err(e) = app.start_bridge(cx) {
+                    app.settings.mcp_bridge_enabled = false;
+                    app.storage.save_settings(&app.settings);
+                    window.push_notification(
+                        Notification::error(i18n::tf("settings.mcp_bridge_failed", &[("e", &e)])),
+                        cx,
+                    );
+                }
+            });
+        }
+
         Self {
             storage,
             engine,
@@ -627,7 +645,28 @@ impl MqttXApp {
             bounds_flush_tx: bounds_tx,
             _bounds_obs: bounds_obs,
             _bounds_pump: bounds_pump,
+            bridge: None,
+            agent_subs: Vec::new(),
         }
+    }
+
+    /// 启动本机桥接（已启动则无操作）。
+    pub(crate) fn start_bridge(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.bridge.is_some() {
+            return Ok(());
+        }
+        let runtime = crate::bridge::start(
+            cx.entity().downgrade(),
+            self.storage.bridge_path(),
+            crate::update::current_version().to_string(),
+            cx,
+        )?;
+        self.bridge = Some(runtime);
+        Ok(())
+    }
+
+    pub(crate) fn stop_bridge(&mut self) {
+        self.bridge = None;
     }
 
     // ── 引擎事件 ──────────────────────────────────────────────────────────
