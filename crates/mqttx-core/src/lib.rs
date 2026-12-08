@@ -5,6 +5,7 @@
 // 语言包编译期内嵌（key = 语义标识符，en/zh-CN 并排）；miss 回退 en。
 rust_i18n::i18n!("locales", fallback = "en");
 
+pub mod agent;
 pub mod aliyun;
 pub mod i18n;
 pub mod model;

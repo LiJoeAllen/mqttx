@@ -4472,6 +4472,7 @@ dependencies = [
  "sha2 0.11.1",
  "smol",
  "sys-locale",
+ "tempfile",
  "tokio",
  "uuid",
 ]
