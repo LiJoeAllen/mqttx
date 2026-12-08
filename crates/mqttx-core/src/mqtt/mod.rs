@@ -6,8 +6,8 @@
 //! - [`v4`] MQTT 3.1.1 客户端构建与事件循环
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use rumqttc::mqttbytes::v5::PublishProperties as V5PublishProperties;
 use rumqttc::{
@@ -70,6 +70,16 @@ pub enum EngineEvent {
 
 pub type EventSender = smol::channel::Sender<EngineEvent>;
 
+/// 操作结果接收端：CLI / 桥接线程用 `recv_timeout` 等待 broker 回执。
+pub type TrackResult = std::sync::mpsc::Receiver<Result<(), String>>;
+
+/// 连接状态快照（含最近一次错误原文，供 CLI / MCP 展示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    pub status: ConnectionStatus,
+    pub error: Option<String>,
+}
+
 // ─── 句柄 ────────────────────────────────────────────────────────────────────
 
 enum ClientKind {
@@ -98,6 +108,9 @@ pub struct MqttEngine {
     seq: Arc<AtomicU64>,
     /// 因 UI 队列满而被丢弃的高频事件数（消息/日志），仅在丢弃时递增
     dropped: AtomicU64,
+    /// 各连接最近一次状态（由 [`MqttEngine::emit`] 集中更新，CLI / 桥接查询）
+    statuses: Mutex<HashMap<String, StatusSnapshot>>,
+    status_cv: Condvar,
 }
 
 fn now_ms() -> i64 {
@@ -198,7 +211,42 @@ impl MqttEngine {
             tx,
             seq: Arc::new(AtomicU64::new(1)),
             dropped: AtomicU64::new(0),
+            statuses: Mutex::new(HashMap::new()),
+            status_cv: Condvar::new(),
         })
+    }
+
+    /// 当前连接状态；未知连接返回 `None`。
+    pub fn status(&self, id: &str) -> Option<StatusSnapshot> {
+        self.statuses.lock().unwrap().get(id).cloned()
+    }
+
+    /// 等待连接进入非 `Connecting` 状态（Connected / Error / Disconnected）。
+    /// 超时返回当时快照；连接从未出现则返回 `None`。
+    pub fn wait_status(&self, id: &str, timeout: Duration) -> Option<StatusSnapshot> {
+        let deadline = Instant::now() + timeout;
+        let mut map = self.statuses.lock().unwrap();
+        loop {
+            if let Some(snap) = map.get(id)
+                && snap.status != ConnectionStatus::Connecting
+            {
+                return Some(snap.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return map.get(id).cloned();
+            }
+            let (guard, _) = self.status_cv.wait_timeout(map, deadline - now).unwrap();
+            map = guard;
+        }
+    }
+
+    /// 关闭全部连接（CLI 无头会话退出时使用）。
+    pub fn close_all(&self) {
+        let ids: Vec<String> = self.conns.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.close(&id, true);
+        }
     }
 
     fn next_seq(&self) -> u64 {
@@ -216,6 +264,24 @@ impl MqttEngine {
     /// 修复前用的是无界通道：到达速率持续超过消费速率时队列无界增长，单条消息最长
     /// 可携带 128KB payload，内存没有上界。
     fn emit(&self, event: EngineEvent) {
+        // 状态变化先落到引擎侧快照再投递 UI：CLI / 桥接线程等待状态时
+        // 不依赖 UI 是否及时消费事件。
+        if let EngineEvent::Status {
+            connection_id,
+            status,
+            error,
+            ..
+        } = &event
+        {
+            self.statuses.lock().unwrap().insert(
+                connection_id.clone(),
+                StatusSnapshot {
+                    status: *status,
+                    error: error.clone(),
+                },
+            );
+            self.status_cv.notify_all();
+        }
         let droppable = matches!(event, EngineEvent::Message(_) | EngineEvent::Log(_));
         match self.tx.try_send(event) {
             Ok(()) => {}
@@ -454,93 +520,142 @@ impl MqttEngine {
     pub fn publish(self: &Arc<Self>, connection_id: String, params: PublishParams) {
         let engine = Arc::clone(self);
         self.runtime.spawn(async move {
-            let Some(client) = engine.client_of(&connection_id) else {
-                engine.log(
+            let _ = engine.publish_inner(connection_id, params, false).await;
+        });
+    }
+
+    /// 发布并等待 broker 回执（QoS 0 为写盘完成，QoS 1/2 为 PUBACK/PUBCOMP）。
+    pub fn publish_tracked(
+        self: &Arc<Self>,
+        connection_id: String,
+        params: PublishParams,
+    ) -> TrackResult {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let engine = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = tx.send(engine.publish_inner(connection_id, params, true).await);
+        });
+        rx
+    }
+
+    async fn publish_inner(
+        self: Arc<Self>,
+        connection_id: String,
+        params: PublishParams,
+        tracked: bool,
+    ) -> Result<(), String> {
+        let Some(client) = self.client_of(&connection_id) else {
+            self.log(
+                &connection_id,
+                LogLevel::Error,
+                "publish_error",
+                i18n::t("engine.publish_no_connection").into(),
+                None,
+            );
+            return Err("connection not found".into());
+        };
+        let payload = params
+            .raw_bytes
+            .clone()
+            .unwrap_or_else(|| params.payload.as_bytes().to_vec());
+        // 实际发送的字节留给 Published 事件（记录需要真实内容）
+        let sent_payload = payload.clone();
+        // v5 与 v4 两个 crate 各自定义 ClientError，统一归一化为 String。
+        let result: Result<(), String> = match &client {
+            ClientKind::V5(client) => {
+                let props = V5PublishProperties {
+                    user_properties: params.user_properties.clone(),
+                    content_type: params.content_type.clone(),
+                    message_expiry_interval: params.message_expiry_interval,
+                    response_topic: params.response_topic.clone(),
+                    correlation_data: params
+                        .correlation_data
+                        .clone()
+                        .map(|s| s.into_bytes().into()),
+                    ..Default::default()
+                };
+                let options = V5PublishOptions::new(v5_qos(params.qos))
+                    .retain(params.retain)
+                    .properties(props);
+                if tracked {
+                    match client
+                        .publish_tracked(params.topic.clone(), payload, options)
+                        .await
+                    {
+                        Ok(notice) => notice
+                            .wait_completion_async()
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    client
+                        .publish(params.topic.clone(), payload, options)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            }
+            ClientKind::V4(client) => {
+                let options = rv4::PublishOptions::new(v4_qos(params.qos)).retain(params.retain);
+                if tracked {
+                    match client
+                        .publish_tracked(params.topic.clone(), payload, options)
+                        .await
+                    {
+                        Ok(notice) => notice
+                            .wait_completion_async()
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    client
+                        .publish(params.topic.clone(), payload, options)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            }
+        };
+        match &result {
+            Ok(()) => {
+                self.log(
+                    &connection_id,
+                    LogLevel::Info,
+                    "publish_sent",
+                    i18n::tf(
+                        "engine.publish_sent",
+                        &[
+                            ("topic", &params.topic),
+                            ("qos", &params.qos),
+                            ("retain", &params.retain),
+                        ],
+                    ),
+                    None,
+                );
+                self.emit(EngineEvent::Published {
+                    connection_id,
+                    topic: params.topic,
+                    payload: sent_payload,
+                    qos: params.qos,
+                    retain: params.retain,
+                    content_type: params.content_type,
+                    user_properties: params.user_properties,
+                    response_topic: params.response_topic,
+                    correlation_data: params.correlation_data,
+                    message_expiry_interval: params.message_expiry_interval,
+                });
+            }
+            Err(e) => {
+                self.log(
                     &connection_id,
                     LogLevel::Error,
                     "publish_error",
-                    i18n::t("engine.publish_no_connection").into(),
+                    i18n::tf("engine.publish_failed", &[("e", e)]),
                     None,
                 );
-                return;
-            };
-            let payload = params
-                .raw_bytes
-                .clone()
-                .unwrap_or_else(|| params.payload.as_bytes().to_vec());
-            // 实际发送的字节留给 Published 事件（记录需要真实内容）
-            let sent_payload = payload.clone();
-            // v5 与 v4 两个 crate 各自定义 ClientError，统一归一化为 String。
-            let result: Result<(), String> = match &client {
-                ClientKind::V5(client) => {
-                    let props = V5PublishProperties {
-                        user_properties: params.user_properties.clone(),
-                        content_type: params.content_type.clone(),
-                        message_expiry_interval: params.message_expiry_interval,
-                        response_topic: params.response_topic.clone(),
-                        correlation_data: params
-                            .correlation_data
-                            .clone()
-                            .map(|s| s.into_bytes().into()),
-                        ..Default::default()
-                    };
-                    let options = V5PublishOptions::new(v5_qos(params.qos))
-                        .retain(params.retain)
-                        .properties(props);
-                    client
-                        .publish(params.topic.clone(), payload, options)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-                ClientKind::V4(client) => {
-                    let options =
-                        rv4::PublishOptions::new(v4_qos(params.qos)).retain(params.retain);
-                    client
-                        .publish(params.topic.clone(), payload, options)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-            };
-            match result {
-                Ok(_) => {
-                    engine.log(
-                        &connection_id,
-                        LogLevel::Info,
-                        "publish_sent",
-                        i18n::tf(
-                            "engine.publish_sent",
-                            &[
-                                ("topic", &params.topic),
-                                ("qos", &params.qos),
-                                ("retain", &params.retain),
-                            ],
-                        ),
-                        None,
-                    );
-                    engine.emit(EngineEvent::Published {
-                        connection_id,
-                        topic: params.topic,
-                        payload: sent_payload,
-                        qos: params.qos,
-                        retain: params.retain,
-                        content_type: params.content_type,
-                        user_properties: params.user_properties,
-                        response_topic: params.response_topic,
-                        correlation_data: params.correlation_data,
-                        message_expiry_interval: params.message_expiry_interval,
-                    });
-                }
-                Err(e) => {
-                    engine.log(
-                        &connection_id,
-                        LogLevel::Error,
-                        "publish_error",
-                        i18n::tf("engine.publish_failed", &[("e", &e)]),
-                        None,
-                    );
-                }
             }
-        });
+        }
+        result
     }
 
     // ── 订阅 / 取消订阅 ─────────────────────────────────────────────────────
@@ -560,127 +675,224 @@ impl MqttEngine {
     ) {
         let engine = Arc::clone(self);
         self.runtime.spawn(async move {
-            let Some(client) = engine.client_of(&connection_id) else {
-                engine.emit(EngineEvent::SubscribeResult {
-                    connection_id,
-                    topic: sub.topic,
-                    qos: sub.qos,
-                    ok: false,
-                    error: Some(i18n::t("engine.connection_not_found").into()),
-                });
-                return;
-            };
-            engine.log(
-                &connection_id,
-                LogLevel::Info,
-                "subscribe",
-                i18n::tf(
-                    "engine.subscribe_topic",
-                    &[("topic", &sub.topic), ("qos", &sub.qos)],
-                ),
-                None,
-            );
-            let result = match &client {
-                ClientKind::V5(client) => {
-                    // NL/RAP/Retain Handling 是「按主题过滤器」的订阅选项，
-                    // 订阅标识符则在订阅报文属性里，分别写入两处。
-                    let filter = SubscribeFilterInput::new(sub.topic.clone(), v5_qos(sub.qos))
-                        .no_local(opts.no_local)
-                        .preserve_retain(opts.retain_as_published)
-                        .retain_forward_rule(match opts.retain_handling {
-                            1 => RetainForwardRule::OnNewSubscribe,
-                            2 => RetainForwardRule::Never,
-                            _ => RetainForwardRule::OnEverySubscribe,
-                        });
-                    let properties = V5SubscribeProperties {
-                        // 0 不是合法的订阅标识符，按未设置处理
-                        id: opts.sub_identifier.filter(|v| *v > 0).map(|v| v as usize),
-                        user_properties: Vec::new(),
-                    };
-                    match client
-                        .subscribe_many_with_properties_tracked(std::iter::once(filter), properties)
-                        .await
-                    {
-                        Ok(notice) => notice
-                            .wait_completion_async()
-                            .await
-                            .map_err(|e| i18n::tf("engine.subscribe_rejected", &[("e", &e)])),
-                        Err(e) => Err(i18n::tf("engine.subscribe_request_failed", &[("e", &e)])),
-                    }
-                }
-                ClientKind::V4(client) => {
-                    match client
-                        .subscribe_tracked(sub.topic.clone(), v4_qos(sub.qos))
-                        .await
-                    {
-                        Ok(notice) => notice
-                            .wait_completion_async()
-                            .await
-                            .map_err(|e| i18n::tf("engine.subscribe_rejected", &[("e", &e)])),
-                        Err(e) => Err(i18n::tf("engine.subscribe_request_failed", &[("e", &e)])),
-                    }
-                }
-            };
-            let (ok, error) = match result {
-                Ok(()) => (true, None),
-                Err(e) => {
-                    engine.log(
-                        &connection_id,
-                        LogLevel::Error,
-                        "subscribe_error",
-                        e.clone(),
-                        None,
-                    );
-                    (false, Some(e))
-                }
-            };
-            engine.emit(EngineEvent::SubscribeResult {
+            let _ = engine
+                .subscribe_with_options_inner(connection_id, sub, opts, None)
+                .await;
+        });
+    }
+
+    /// 订阅并等待 SUBACK；接收端得到 broker 原文错误，UI 事件仍用本地化文案。
+    pub fn subscribe_with_options_tracked(
+        self: &Arc<Self>,
+        connection_id: String,
+        sub: Subscription,
+        opts: SubscribeOptions,
+    ) -> TrackResult {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let engine = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = engine
+                .subscribe_with_options_inner(connection_id, sub, opts, Some(tx))
+                .await;
+        });
+        rx
+    }
+
+    async fn subscribe_with_options_inner(
+        self: Arc<Self>,
+        connection_id: String,
+        sub: Subscription,
+        opts: SubscribeOptions,
+        result_tx: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    ) -> Result<(), String> {
+        let Some(client) = self.client_of(&connection_id) else {
+            let ui_error = i18n::t("engine.connection_not_found").to_string();
+            if let Some(tx) = result_tx {
+                let _ = tx.send(Err("connection not found".into()));
+            }
+            self.emit(EngineEvent::SubscribeResult {
                 connection_id,
                 topic: sub.topic,
                 qos: sub.qos,
-                ok,
-                error,
+                ok: false,
+                error: Some(ui_error.clone()),
             });
+            return Err(ui_error);
+        };
+        self.log(
+            &connection_id,
+            LogLevel::Info,
+            "subscribe",
+            i18n::tf(
+                "engine.subscribe_topic",
+                &[("topic", &sub.topic), ("qos", &sub.qos)],
+            ),
+            None,
+        );
+        // 原始错误与 UI 错误分开：CLI / MCP 需要稳定的英文原文，
+        // 界面事件继续使用本地化提示。
+        let result: Result<(), (String, String)> = match &client {
+            ClientKind::V5(client) => {
+                // NL/RAP/Retain Handling 是「按主题过滤器」的订阅选项，
+                // 订阅标识符则在订阅报文属性里，分别写入两处。
+                let filter = SubscribeFilterInput::new(sub.topic.clone(), v5_qos(sub.qos))
+                    .no_local(opts.no_local)
+                    .preserve_retain(opts.retain_as_published)
+                    .retain_forward_rule(match opts.retain_handling {
+                        1 => RetainForwardRule::OnNewSubscribe,
+                        2 => RetainForwardRule::Never,
+                        _ => RetainForwardRule::OnEverySubscribe,
+                    });
+                let properties = V5SubscribeProperties {
+                    // 0 不是合法的订阅标识符，按未设置处理
+                    id: opts.sub_identifier.filter(|v| *v > 0).map(|v| v as usize),
+                    user_properties: Vec::new(),
+                };
+                match client
+                    .subscribe_many_with_properties_tracked(std::iter::once(filter), properties)
+                    .await
+                {
+                    Ok(notice) => notice.wait_completion_async().await.map_err(|e| {
+                        (
+                            e.to_string(),
+                            i18n::tf("engine.subscribe_rejected", &[("e", &e)]),
+                        )
+                    }),
+                    Err(e) => Err((
+                        e.to_string(),
+                        i18n::tf("engine.subscribe_request_failed", &[("e", &e)]),
+                    )),
+                }
+            }
+            ClientKind::V4(client) => {
+                match client
+                    .subscribe_tracked(sub.topic.clone(), v4_qos(sub.qos))
+                    .await
+                {
+                    Ok(notice) => notice.wait_completion_async().await.map_err(|e| {
+                        (
+                            e.to_string(),
+                            i18n::tf("engine.subscribe_rejected", &[("e", &e)]),
+                        )
+                    }),
+                    Err(e) => Err((
+                        e.to_string(),
+                        i18n::tf("engine.subscribe_request_failed", &[("e", &e)]),
+                    )),
+                }
+            }
+        };
+        let (ok, receiver_error, ui_error) = match result {
+            Ok(()) => (true, Ok(()), None),
+            Err((raw, ui)) => {
+                self.log(
+                    &connection_id,
+                    LogLevel::Error,
+                    "subscribe_error",
+                    ui.clone(),
+                    None,
+                );
+                (false, Err(raw), Some(ui))
+            }
+        };
+        if let Some(tx) = result_tx {
+            let _ = tx.send(receiver_error.clone());
+        }
+        self.emit(EngineEvent::SubscribeResult {
+            connection_id,
+            topic: sub.topic,
+            qos: sub.qos,
+            ok,
+            error: ui_error,
         });
+        receiver_error
     }
 
     pub fn unsubscribe(self: &Arc<Self>, connection_id: String, topic: String) {
         let engine = Arc::clone(self);
         self.runtime.spawn(async move {
-            let Some(client) = engine.client_of(&connection_id) else {
-                return;
-            };
-            let result: Result<(), String> = match &client {
-                ClientKind::V5(client) => client
-                    .unsubscribe(topic.clone())
-                    .await
-                    .map_err(|e| e.to_string()),
-                ClientKind::V4(client) => client
-                    .unsubscribe(topic.clone())
-                    .await
-                    .map_err(|e| e.to_string()),
-            };
-            match result {
-                Ok(()) => {
-                    engine.log(
-                        &connection_id,
-                        LogLevel::Info,
-                        "unsubscribe",
-                        i18n::tf("engine.unsubscribe_ok", &[("topic", &topic)]),
-                        None,
-                    );
-                }
-                Err(e) => {
-                    engine.log(
-                        &connection_id,
-                        LogLevel::Error,
-                        "unsubscribe_error",
-                        i18n::tf("engine.unsubscribe_failed", &[("e", &e)]),
-                        None,
-                    );
+            let _ = engine.unsubscribe_inner(connection_id, topic, false).await;
+        });
+    }
+
+    /// 取消订阅并等待 UNSUBACK。
+    pub fn unsubscribe_tracked(
+        self: &Arc<Self>,
+        connection_id: String,
+        topic: String,
+    ) -> TrackResult {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let engine = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let _ = tx.send(engine.unsubscribe_inner(connection_id, topic, true).await);
+        });
+        rx
+    }
+
+    async fn unsubscribe_inner(
+        self: Arc<Self>,
+        connection_id: String,
+        topic: String,
+        tracked: bool,
+    ) -> Result<(), String> {
+        let Some(client) = self.client_of(&connection_id) else {
+            return Err("connection not found".into());
+        };
+        let result: Result<(), String> = match &client {
+            ClientKind::V5(client) => {
+                if tracked {
+                    match client.unsubscribe_tracked(topic.clone()).await {
+                        Ok(notice) => notice
+                            .wait_completion_async()
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    client
+                        .unsubscribe(topic.clone())
+                        .await
+                        .map_err(|e| e.to_string())
                 }
             }
-        });
+            ClientKind::V4(client) => {
+                if tracked {
+                    match client.unsubscribe_tracked(topic.clone()).await {
+                        Ok(notice) => notice
+                            .wait_completion_async()
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    client
+                        .unsubscribe(topic.clone())
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            }
+        };
+        match &result {
+            Ok(()) => {
+                self.log(
+                    &connection_id,
+                    LogLevel::Info,
+                    "unsubscribe",
+                    i18n::tf("engine.unsubscribe_ok", &[("topic", &topic)]),
+                    None,
+                );
+            }
+            Err(e) => {
+                self.log(
+                    &connection_id,
+                    LogLevel::Error,
+                    "unsubscribe_error",
+                    i18n::tf("engine.unsubscribe_failed", &[("e", e)]),
+                    None,
+                );
+            }
+        }
+        result
     }
 
     /// 在引擎的 tokio runtime 上调度阻塞任务（OTA 下载等），
@@ -798,7 +1010,124 @@ fn reconnect_delay(attempt: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
     use super::error_hint;
+    use super::{ConnectionStatus, EngineEvent, MqttEngine, SubscribeOptions};
+    use crate::model::{ConnectionConfig, PublishParams, Subscription};
+
+    fn test_engine() -> (Arc<MqttEngine>, smol::channel::Receiver<EngineEvent>) {
+        let (tx, rx) = smol::channel::unbounded();
+        (MqttEngine::new(tx), rx)
+    }
+
+    fn status_event(id: &str, status: ConnectionStatus) -> EngineEvent {
+        EngineEvent::Status {
+            connection_id: id.to_string(),
+            status,
+            error: None,
+            reason_code: None,
+            session_present: None,
+        }
+    }
+
+    #[test]
+    fn wait_status_wakes_on_emitted_status() {
+        let (engine, _rx) = test_engine();
+        let waiter = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || engine.wait_status("c1", Duration::from_secs(2)))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        engine.emit(status_event("c1", ConnectionStatus::Connected));
+        let snap = waiter
+            .join()
+            .expect("waiter thread")
+            .expect("status snapshot");
+        assert_eq!(snap.status, ConnectionStatus::Connected);
+    }
+
+    #[test]
+    fn wait_status_times_out_without_event() {
+        let (engine, _rx) = test_engine();
+        let started = Instant::now();
+        assert!(
+            engine
+                .wait_status("missing", Duration::from_millis(20))
+                .is_none()
+        );
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn connect_sets_connecting_synchronously() {
+        let (engine, _rx) = test_engine();
+        let mut cfg = ConnectionConfig::new();
+        cfg.id = "c-connect".into();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = 1;
+        cfg.auto_reconnect = false;
+        engine.connect(cfg);
+        assert_eq!(
+            engine.status("c-connect").map(|s| s.status),
+            Some(ConnectionStatus::Connecting)
+        );
+        engine.close_all();
+    }
+
+    #[test]
+    fn close_all_clears_handles() {
+        let (engine, _rx) = test_engine();
+        let mut cfg = ConnectionConfig::new();
+        cfg.id = "c-close".into();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = 1;
+        cfg.auto_reconnect = false;
+        engine.connect(cfg);
+        assert!(!engine.conns.lock().unwrap().is_empty());
+        engine.close_all();
+        assert!(engine.conns.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tracked_ops_report_missing_connection() {
+        let (engine, _rx) = test_engine();
+        let publish = engine.publish_tracked(
+            "missing".into(),
+            PublishParams {
+                topic: "t".into(),
+                payload: "x".into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            publish
+                .recv_timeout(Duration::from_secs(2))
+                .expect("publish result")
+                .is_err()
+        );
+
+        let subscribe = engine.subscribe_with_options_tracked(
+            "missing".into(),
+            Subscription::new("missing", "t", 0),
+            SubscribeOptions::default(),
+        );
+        assert!(
+            subscribe
+                .recv_timeout(Duration::from_secs(2))
+                .expect("subscribe result")
+                .is_err()
+        );
+
+        let unsubscribe = engine.unsubscribe_tracked("missing".into(), "t".into());
+        assert!(
+            unsubscribe
+                .recv_timeout(Duration::from_secs(2))
+                .expect("unsubscribe result")
+                .is_err()
+        );
+    }
 
     #[test]
     fn connack_codes_classify_before_generic_refused() {

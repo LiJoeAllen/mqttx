@@ -56,6 +56,64 @@ fn v5_tcp_pubsub_roundtrip() {
 
 #[test]
 #[ignore = "需外网：MQTTX_LIVE=1 cargo test --test engine_live -- --ignored"]
+fn v5_tracked_ops_roundtrip() {
+    use mqttx_core::model::SubscribeOptions;
+    use mqttx_core::mqtt::TrackResult;
+
+    fn wait_result(rx: TrackResult, timeout: Duration) -> Result<(), String> {
+        rx.recv_timeout(timeout).expect("tracked result")
+    }
+
+    let (tx, rx) = smol::channel::unbounded();
+    let engine = MqttEngine::new(tx);
+
+    let mut cfg = ConnectionConfig::new();
+    cfg.name = "live-v5-tracked".into();
+    cfg.host = "broker.emqx.io".into();
+    cfg.port = 1883;
+    cfg.transport = TransportKind::Tcp;
+    cfg.protocol = ProtocolVersion::V5;
+    cfg.auto_reconnect = false;
+    cfg.auto_resubscribe = false;
+    let cid = cfg.id.clone();
+    let topic = format!("mqttx/cli-test/{}/{}", cid, uuid::Uuid::new_v4());
+
+    engine.connect(cfg);
+    assert!(wait_connected(&rx), "未能在 15 秒内连接 broker.emqx.io");
+
+    let sub_result = engine.subscribe_with_options_tracked(
+        cid.clone(),
+        Subscription::new(cid.clone(), topic.clone(), 1),
+        SubscribeOptions::default(),
+    );
+    wait_result(sub_result, Duration::from_secs(8)).expect("SUBACK");
+    std::thread::sleep(Duration::from_millis(500));
+
+    let pub_result = engine.publish_tracked(
+        cid.clone(),
+        PublishParams {
+            topic: topic.clone(),
+            payload: "hello-tracked".into(),
+            qos: 1,
+            ..Default::default()
+        },
+    );
+    wait_result(pub_result, Duration::from_secs(8)).expect("PUBACK");
+
+    assert!(
+        pump(&rx, Duration::from_secs(10), |ev| match ev {
+            EngineEvent::Message(m) => &*m.topic == topic && &*m.payload == "hello-tracked",
+            _ => false,
+        }),
+        "未收到自己发布的消息（tracked 回环失败）"
+    );
+
+    let unsub_result = engine.unsubscribe_tracked(cid.clone(), topic.clone());
+    wait_result(unsub_result, Duration::from_secs(8)).expect("UNSUBACK");
+}
+
+#[test]
+#[ignore = "需外网：MQTTX_LIVE=1 cargo test --test engine_live -- --ignored"]
 fn v311_tcp_connect() {
     let (tx, rx) = smol::channel::unbounded();
     let engine = MqttEngine::new(tx);
