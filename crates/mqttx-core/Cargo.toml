@@ -1,0 +1,29 @@
+[package]
+name = "mqttx-core"
+version = "1.4.0"
+edition.workspace = true
+description = "MQTTX 核心库：数据模型、持久化、MQTT 引擎与 i18n"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+chrono = { version = "0.4", features = ["clock"] }
+dirs = "7"
+hmac = "0.13"
+rust-i18n = "4.2"
+# 自定义 TLS（自定义 CA / 双向认证 / 跳过校验），版本与 rumqttc 内部使用的 rustls 一致
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+# 加载系统根证书，作为自定义 CA 的补充
+rustls-native-certs = "0.8"
+rumqttc = { package = "rumqttc-v5-next", version = "0.34", features = ["websocket"] }
+rumqttc-v4 = { package = "rumqttc-v4-next", version = "0.34", features = ["websocket"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+smol = "2"
+sys-locale = "0.3"
+# MQTT 引擎运行在独立的 tokio runtime 线程上
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "io-util"] }
+uuid = { version = "1", features = ["v4"] }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rumqttc::TlsConfiguration;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-use crate::model::{ConnectionConfig, SslConfig};
-use crate::ui::i18n; // ─── 引擎事件 ────────────────────────────────────────────────────────────────
+use crate::i18n;
+use crate::model::{ConnectionConfig, SslConfig}; // ─── 引擎事件 ────────────────────────────────────────────────────────────────
 
 /// SSL 配置非默认时构建自定义 rustls 配置；返回 None 表示沿用 rumqttc 默认 TLS。
 /// 文件读取/解析失败在此返回 Err，由 connect 的错误通道上报为连接失败事件。

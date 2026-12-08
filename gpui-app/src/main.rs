@@ -54,6 +54,10 @@ fn main() {
     }
 
     let _sentry_guard = init_sentry();
+    // 核心库不直接依赖 Sentry：存储层通过钩子上报持久化错误。
+    mqttx_desktop::store::set_error_reporter(|msg| {
+        sentry::capture_message(msg, sentry::Level::Error);
+    });
     // sentry 的 panic 钩子只捕获不等待传输；再包一层在钩子末尾 flush，
     // 保证 panic=abort 立即终止进程前事件已送出。
     let chained_panic_hook = std::panic::take_hook();

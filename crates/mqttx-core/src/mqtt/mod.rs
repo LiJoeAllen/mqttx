@@ -17,11 +17,11 @@ use rumqttc::{
 use rumqttc_v4 as rv4;
 use tokio::sync::watch;
 
+use crate::i18n;
 use crate::model::{
     ConnectionConfig, ConnectionStatus, LogEntry, LogLevel, MqttRecord, PublishParams,
     SubscribeOptions, Subscription,
-};
-use crate::ui::i18n; // ─── 引擎事件 ────────────────────────────────────────────────────────────────
+}; // ─── 引擎事件 ────────────────────────────────────────────────────────────────
 
 mod tls;
 mod v4;

@@ -46,7 +46,7 @@ static LANG: AtomicU8 = AtomicU8::new(0);
 /// 已渲染界面的刷新由调用方负责（settings 保存路径带整窗 refresh）。
 pub fn set_lang(lang: Lang) {
     LANG.store(lang as u8, Ordering::Relaxed);
-    gpui_kit::component::set_locale(match lang {
+    rust_i18n::set_locale(match lang {
         Lang::Zh => LOCALE_ZH,
         Lang::En => LOCALE_EN,
     });
@@ -199,9 +199,17 @@ mod tests {
     #[test]
     fn call_sites_covered_by_yml() {
         let map = load_locale_yml("en");
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // 语言包迁入 core 后，调用点分布在 core / 桌面应用 / CLI 三处。
+        let roots = [
+            manifest.join("src"),
+            manifest.join("../../gpui-app/src"),
+            manifest.join("../mqttx-cli/src"),
+        ];
         let mut files = Vec::new();
-        collect_rs(&root, &mut files);
+        for root in roots.iter().filter(|r| r.exists()) {
+            collect_rs(root, &mut files);
+        }
         assert!(!files.is_empty(), "应扫描到源码文件");
         let mut missing = Vec::new();
         for f in files {

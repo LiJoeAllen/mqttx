@@ -13,7 +13,7 @@ use crate::model::{
 }; // ─── 引擎事件 ────────────────────────────────────────────────────────────────
 
 use super::*;
-use crate::ui::i18n;
+use crate::i18n;
 
 pub(super) fn build_v4(
     cfg: &ConnectionConfig,

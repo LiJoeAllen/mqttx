@@ -4,15 +4,32 @@
 //!
 //! 刻意与官方 Electron MQTTX 的 `MQTTX/` 目录区分，避免互相覆盖数据。
 
+/// 可选的错误上报钩子。桌面端在 Sentry 初始化后安装；CLI 不安装，
+/// 仅保留 stderr 诊断。
+pub type ErrorReporter = fn(&str);
+
+static ERROR_REPORTER: std::sync::OnceLock<ErrorReporter> = std::sync::OnceLock::new();
+
+/// 安装错误上报钩子；重复调用不覆盖首个安装者。
+pub fn set_error_reporter(reporter: ErrorReporter) {
+    let _ = ERROR_REPORTER.set(reporter);
+}
+
+fn report_error(msg: &str) {
+    if let Some(reporter) = ERROR_REPORTER.get() {
+        reporter(msg);
+    }
+}
+
 /// 存储层诊断输出到 stderr（避免仅为文件持久化引入日志框架），
-/// 并同步上报 Sentry（未初始化时为空操作）。
+/// 并同步交给可选的上报钩子（未安装时为空操作）。
 macro_rules! elog {
     ($($arg:tt)*) => {{
         let msg = format!($($arg)*);
         eprintln!("[store][{}] {}",
             chrono::Local::now().format("%H:%M:%S"),
             msg);
-        sentry::capture_message(&msg, sentry::Level::Error);
+        report_error(&msg);
     }};
 }
 
@@ -37,9 +54,20 @@ pub struct Storage {
 
 impl Storage {
     pub fn new() -> Self {
-        let dir = dirs::data_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("MQTTX-GPUI");
+        // MQTTX_DATA_DIR 供 CLI 集成测试与便携场景隔离数据目录；
+        // 未设置时沿用系统应用数据目录。
+        let dir = std::env::var_os("MQTTX_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::data_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("MQTTX-GPUI")
+            });
+        Self::at(dir)
+    }
+
+    /// 在指定目录打开存储（目录不存在时创建）。
+    pub fn at(dir: PathBuf) -> Self {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             elog!("创建数据目录 {} 失败: {e}", dir.display());
         }
@@ -51,6 +79,11 @@ impl Storage {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    /// 本机 CLI/MCP 桥接文件的固定路径（GUI 启动桥接时写入）。
+    pub fn bridge_path(&self) -> PathBuf {
+        self.path("mcp-bridge.json")
     }
 
     fn read_json<T: for<'de> serde::Deserialize<'de>>(&self, name: &str) -> Result<Option<T>> {
@@ -71,9 +104,8 @@ impl Storage {
     }
 
     fn read_json_inner<T: for<'de> serde::Deserialize<'de>>(&self, p: &Path) -> Result<Option<T>> {
-        let mut text = std::fs::read_to_string(p).with_context(|| {
-            crate::ui::i18n::tf("io.err_read", &[("p", &p.display().to_string())])
-        })?;
+        let mut text = std::fs::read_to_string(p)
+            .with_context(|| crate::i18n::tf("io.err_read", &[("p", &p.display().to_string())]))?;
         // 容忍 Windows 编辑器/PowerShell 写入的 UTF-8 BOM（BOM 只有 1 个字符，逐字符剥离）
         if let Some(rest) = text.strip_prefix('\u{feff}') {
             text = rest.to_string();
@@ -82,7 +114,7 @@ impl Storage {
             return Ok(None);
         }
         let value = serde_json::from_str(&text).with_context(|| {
-            crate::ui::i18n::tf("io.err_parse_json_path", &[("p", &p.display().to_string())])
+            crate::i18n::tf("io.err_parse_json_path", &[("p", &p.display().to_string())])
         })?;
         Ok(Some(value))
     }
@@ -267,9 +299,9 @@ impl Default for Storage {
 /// 导出连接为 JSON 数组（与 connections.json 同构：缩进格式化、UTF-8 无 BOM）。
 pub fn export_connections_to(path: &Path, conns: &[ConnectionConfig]) -> Result<(), String> {
     let text = serde_json::to_string_pretty(conns)
-        .map_err(|e| crate::ui::i18n::tf("io.err_serialize", &[("e", &e.to_string())]))?;
+        .map_err(|e| crate::i18n::tf("io.err_serialize", &[("e", &e.to_string())]))?;
     std::fs::write(path, text).map_err(|e| {
-        crate::ui::i18n::tf(
+        crate::i18n::tf(
             "io.err_write",
             &[("p", &path.display().to_string()), ("e", &e.to_string())],
         )
@@ -282,27 +314,27 @@ pub fn export_connections_to(path: &Path, conns: &[ConnectionConfig]) -> Result<
 /// 任一项不是合法连接配置、或 `id` 为空白时，返回带序号的错误信息。
 pub fn import_connections_from(path: &Path) -> Result<Vec<ConnectionConfig>, String> {
     let bytes = std::fs::read(path).map_err(|e| {
-        crate::ui::i18n::tf(
+        crate::i18n::tf(
             "io.err_read",
             &[("p", &path.display().to_string()), ("e", &e.to_string())],
         )
     })?;
     let mut text = String::from_utf8(bytes)
-        .map_err(|_| crate::ui::i18n::tf("io.err_utf8", &[("p", &path.display().to_string())]))?;
+        .map_err(|_| crate::i18n::tf("io.err_utf8", &[("p", &path.display().to_string())]))?;
     if let Some(rest) = text.strip_prefix('\u{feff}') {
         text = rest.to_string();
     }
     let value: serde_json::Value = serde_json::from_str(text.trim())
-        .map_err(|e| crate::ui::i18n::tf("io.err_parse_json", &[("e", &e.to_string())]))?;
+        .map_err(|e| crate::i18n::tf("io.err_parse_json", &[("e", &e.to_string())]))?;
     let items = match value {
         serde_json::Value::Array(items) => items,
         serde_json::Value::Object(mut map) => match map.remove("connections") {
             Some(serde_json::Value::Array(items)) => items,
             _ => {
-                return Err(crate::ui::i18n::t("io.err_missing_field").to_string());
+                return Err(crate::i18n::t("io.err_missing_field").to_string());
             }
         },
-        _ => return Err(crate::ui::i18n::t("io.err_top_level").to_string()),
+        _ => return Err(crate::i18n::t("io.err_top_level").to_string()),
     };
     let mut conns = Vec::with_capacity(items.len());
     for (i, item) in items.into_iter().enumerate() {
@@ -310,12 +342,12 @@ pub fn import_connections_from(path: &Path) -> Result<Vec<ConnectionConfig>, Str
             Ok(c) => {
                 // 空 id 会在去重/订阅关联时产生悬空引用，导入层直接拒绝
                 if c.id.trim().is_empty() {
-                    return Err(crate::ui::i18n::tf("io.err_item_id", &[("n", &(i + 1))]));
+                    return Err(crate::i18n::tf("io.err_item_id", &[("n", &(i + 1))]));
                 }
                 conns.push(c);
             }
             Err(e) => {
-                return Err(crate::ui::i18n::tf(
+                return Err(crate::i18n::tf(
                     "io.err_item_invalid",
                     &[("n", &(i + 1)), ("e", &e.to_string())],
                 ));
@@ -399,9 +431,9 @@ fn export_row(record: &crate::model::MqttRecord) -> ExportedMessage {
 pub fn export_messages_to(path: &Path, records: &[crate::model::MqttRecord]) -> Result<(), String> {
     let rows: Vec<ExportedMessage> = records.iter().map(export_row).collect();
     let text = serde_json::to_string_pretty(&rows)
-        .map_err(|e| crate::ui::i18n::tf("io.err_export", &[("e", &e.to_string())]))?;
+        .map_err(|e| crate::i18n::tf("io.err_export", &[("e", &e.to_string())]))?;
     std::fs::write(path, text).map_err(|e| {
-        crate::ui::i18n::tf(
+        crate::i18n::tf(
             "io.err_write",
             &[("p", &path.display().to_string()), ("e", &e.to_string())],
         )
@@ -454,7 +486,7 @@ pub fn export_messages_csv_to(
         ));
     }
     std::fs::write(path, out).map_err(|e| {
-        crate::ui::i18n::tf(
+        crate::i18n::tf(
             "io.err_write",
             &[("p", &path.display().to_string()), ("e", &e.to_string())],
         )

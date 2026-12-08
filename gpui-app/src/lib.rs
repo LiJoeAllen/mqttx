@@ -1,7 +1,11 @@
-//! MQTTX：数据模型、持久化、MQTT 引擎与 GPUI 界面。
+//! MQTTX 桌面应用：GPUI 界面与平台集成。
+//!
+//! 数据模型、持久化、MQTT 引擎与 i18n 已拆入 `mqttx-core`，这里保留
+//! 原有路径的再导出，避免 UI 调用点大范围改路径。
 
-// 语言包编译期内嵌（key = 语义标识符，en/zh-CN 并排）；miss 回退 en
-rust_i18n::i18n!("locales", fallback = "en");
+// 语言包实际内嵌在 mqttx-core；这里重复加载同一份语言文件，仅为满足
+// `extend!(gpui_component)` 展开时对 `crate::_rust_i18n_backend` 的需求。
+rust_i18n::i18n!("../crates/mqttx-core/locales", fallback = "en");
 
 /// 把 gpui-kit 组件内置文案（按钮/日历/空态等）并入当前语言包。
 /// 启动时调用一次；extend! 展开引用本 crate 的 _rust_i18n_backend，
@@ -19,11 +23,9 @@ pub fn init_themes(cx: &mut gpui_kit::App) {
     ui::app::theme::register_bundled_themes(cx);
 }
 
-pub mod aliyun;
-pub mod model;
-pub mod mqtt;
+pub use mqttx_core::{aliyun, model, mqtt, store};
+
 pub mod platform;
-pub mod store;
 pub mod sysmon;
 pub mod ui;
 pub mod update;

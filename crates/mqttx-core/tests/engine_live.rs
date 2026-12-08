@@ -3,10 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use mqttx_desktop::model::{
+use mqttx_core::model::{
     ConnectionConfig, ConnectionStatus, ProtocolVersion, PublishParams, Subscription, TransportKind,
 };
-use mqttx_desktop::mqtt::{EngineEvent, MqttEngine};
+use mqttx_core::mqtt::{EngineEvent, MqttEngine};
 
 #[test]
 #[ignore = "需外网：MQTTX_LIVE=1 cargo test --test engine_live -- --ignored"]

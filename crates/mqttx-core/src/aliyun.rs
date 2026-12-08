@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::Sha256;
 
+use crate::i18n;
 use crate::model::{ConnectionConfig, ProtocolVersion, TransportKind};
-use crate::ui::i18n;
 
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
