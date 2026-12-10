@@ -4561,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "mqttx-cli"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4577,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "mqttx-core"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "mqttx-desktop"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
