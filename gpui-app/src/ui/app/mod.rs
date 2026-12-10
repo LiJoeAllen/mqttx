@@ -408,10 +408,14 @@ impl MqttXApp {
                         // 检查/下载失败不打扰用户，但也不能完全无声
                         Ok(Err(e)) => {
                             eprintln!("[app] 启动更新检查失败: {e}");
-                            sentry::capture_message(
-                                &format!("startup update check failed: {e}"),
-                                sentry::Level::Warning,
-                            );
+                            // 离线/超时/代理拦截是用户环境的常态，只留本地日志；
+                            // 发布数据异常（缺资产、缺侧车、哈希不符）才进错误追踪。
+                            if !update::is_offline_failure(&e) {
+                                sentry::capture_message(
+                                    &format!("startup update check failed: {e}"),
+                                    sentry::Level::Warning,
+                                );
+                            }
                         }
                         _ => {}
                     }

@@ -13,7 +13,7 @@ mod check;
 mod install;
 mod mode;
 
-pub use check::{check_and_download, check_latest, pick_assets};
+pub use check::{check_and_download, check_latest, is_offline_failure, pick_assets};
 pub use install::{
     cleanup_old, clear_install_consent, discard_staged, download_and_stage,
     install_consent_matches, install_staged, load_staged, mark_install_consent,

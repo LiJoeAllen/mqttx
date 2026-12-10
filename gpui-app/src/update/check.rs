@@ -143,6 +143,32 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
     Err(errors.join("；"))
 }
 
+/// 启动检查失败是否仅由网络不可达引起：所有渠道的错误都停在请求/响应层
+///（离线、DNS、超时、代理拦截），没有出现发布数据异常（缺资产、缺 tag 等）。
+///
+/// 离线是用户环境的常态，这类失败只写本地日志、不进入错误追踪；真正的
+/// 发布配置问题仍按 Warning 上报，避免告警被大量网络噪音淹没。
+pub fn is_offline_failure(err: &str) -> bool {
+    let prefixes: Vec<String> = [
+        "update.err_request",
+        "update.err_page_request",
+        "update.err_parse_response",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        let text = crate::ui::i18n::t(key);
+        text.split('{')
+            .next()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+    })
+    .collect();
+    !prefixes.is_empty()
+        && err
+            .split('；')
+            .all(|part| prefixes.iter().any(|p| part.trim_start().starts_with(p)))
+}
+
 fn check_latest_via_api() -> Result<Option<UpdateInfo>, String> {
     let base = RELEASES_API;
     // 优先 latest 端点（GitHub 恒可用）；回退到列表取第一个非草稿/预发布，作容错
@@ -367,6 +393,23 @@ pub fn check_and_download() -> Result<Option<StagedUpdate>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_check_failure_is_classified_by_request_prefixes() {
+        let req = crate::ui::i18n::t("update.err_request");
+        let prefix = req.split('{').next().expect("request text has {e}");
+        let offline = format!("{prefix}timeout: connect；{prefix}connection reset");
+        assert!(is_offline_failure(&offline));
+
+        // 只要有一条渠道走到了发布数据层（缺资产），就不是纯离线，需要上报
+        let data = crate::ui::i18n::tf(
+            "update.err_no_asset",
+            &[("tag", &"v9.9.9"), ("triple", &"x86_64-test")],
+        );
+        let mixed = format!("{prefix}timeout: connect；{data}");
+        assert!(!is_offline_failure(&mixed));
+        assert!(!is_offline_failure("boom"));
+    }
 
     #[test]
     fn tag_extraction_from_releases_url() {

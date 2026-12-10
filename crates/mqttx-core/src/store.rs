@@ -95,7 +95,9 @@ impl Storage {
         if let Err(e) = &result {
             // 读取/解析失败不能静默：否则「连接全部消失」无任何线索，
             // 且下一次保存会用空数据覆盖本可抢救的原文件。
-            elog!("加载 {} 失败，本次会话将以空数据继续: {e}", p.display());
+            // `{e:#}` 展开 anyhow 链：顶层只有「解析 <path> 失败」，
+            // 真正原因（如 invalid type: map, expected a sequence）在其 source 里。
+            elog!("加载 {} 失败，本次会话将以空数据继续: {e:#}", p.display());
             if let Ok(mut set) = self.corrupt.lock() {
                 set.insert(name.to_string());
             }
