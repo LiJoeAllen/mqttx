@@ -83,6 +83,20 @@ begin
   Result := WizardSilent and CmdLineParamExists('/RELAUNCH=1');
 end;
 
+// MCP 客户端（OpenCode 等）会常驻 mqttx-cli.exe mcp。它是无窗口控制台进程，
+// RestartManager 只能发送 WM_CLOSE 关不掉，且它占着 CLI 二进制，会让 Setup
+// 在复制文件前选择 Abort，导致应用退出但 GUI/CLI 没升级。复制前强制结束 CLI，
+// 保证安装包内的 mqttx.exe 与 mqttx-cli.exe 一起替换。
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Log('Terminating mqttx-cli.exe before replacing files');
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM mqttx-cli.exe /T', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
+
 var
   RemoveData: Boolean;
 

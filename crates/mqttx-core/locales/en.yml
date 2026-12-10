@@ -535,6 +535,7 @@
 "update.install_failed": "Install failed: {e}"
 "update.install_later": "Install on next start"
 "update.install_now": "Install now"
+"update.installer_note": "The installer updates both MQTTX and mqttx-cli. Running CLI/MCP sessions are closed, and the app restarts automatically."
 "update.not_now": "Not now"
 "update.ready": "Version v{v} downloaded and verified, ready to install"
 "update.ready_body": "Version v{v} has been downloaded (sha256 verified)."

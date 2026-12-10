@@ -344,12 +344,23 @@ impl MqttXApp {
                                     dialog
                                         .w(px(440.))
                                         .title(i18n::t("update.ready_title"))
-                                        .child(v_flex().gap_2().child(div().text_sm().child(
-                                            i18n::tf(
-                                                "update.ready_body",
-                                                &[("v", &staged.version)],
-                                            ),
-                                        )))
+                                        .child(
+                                            v_flex()
+                                                .gap_2()
+                                                .child(div().text_sm().child(i18n::tf(
+                                                    "update.ready_body",
+                                                    &[("v", &staged.version)],
+                                                )))
+                                                .when(
+                                                    update::install_mode()
+                                                        == update::InstallMode::Installed,
+                                                    |v| {
+                                                        v.child(div().text_xs().child(i18n::t(
+                                                            "update.installer_note",
+                                                        )))
+                                                    },
+                                                ),
+                                        )
                                         .footer(
                                             h_flex()
                                                 .gap_2()

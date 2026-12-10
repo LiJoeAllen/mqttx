@@ -273,6 +273,17 @@ impl SettingsDialog {
                             .text_color(cx.theme().accent)
                             .child(i18n::tf("update.ready", &[("v", &ver)])),
                     )
+                    .when(
+                        update::install_mode() == update::InstallMode::Installed,
+                        |v| {
+                            v.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(i18n::t("update.installer_note")),
+                            )
+                        },
+                    )
                     .child(
                         h_flex()
                             .gap_1p5()

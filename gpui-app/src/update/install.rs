@@ -574,6 +574,28 @@ fn installer_args(log_path: &Path) -> Vec<String> {
     ]
 }
 
+/// 结束本机所有 `mqttx-cli` 进程，释放 `mqttx-cli.exe` 的文件锁。
+///
+/// MCP 客户端（OpenCode 等）会常驻 `mqttx-cli.exe mcp`；它是无窗口控制台进程，
+/// Inno Setup 的 RestartManager 只能发送 WM_CLOSE，关不掉它，Setup 会在复制
+/// 文件前中止，表现为「应用退出了但 CLI 没升级」或「GUI 更新了、CLI 还是旧版」。
+/// 这里先强制结束，安装器里的 `PrepareToInstall` 还会再兜底一次。
+#[cfg(windows)]
+fn terminate_cli_processes() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill.exe")
+        .args(["/F", "/IM", "mqttx-cli.exe", "/T"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    // taskkill 返回时进程已终止；给系统一点时间释放文件句柄
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}
+
+#[cfg(not(windows))]
+fn terminate_cli_processes() {}
+
 /// 安装暂存的更新。成功后调用方应退出当前进程。
 ///
 /// - 安装版（`kind == Installer`）：拉起暂存的 Setup.exe 静默安装（参数见
@@ -597,7 +619,13 @@ pub fn install_staged(staged: &StagedUpdate) -> Result<(), String> {
     // 安装版：拉起暂存的 Setup.exe 静默安装，由安装器负责关闭本进程、替换
     // 文件并重启（Restart Manager 处理运行中的实例）。绝不能走下面的自替换
     // ——那会绕开 Setup，破坏安装目录与卸载信息的一致性。
+    //
+    // Setup 只能优雅关闭有窗口的 mqttx.exe；MCP 客户端常驻的
+    // `mqttx-cli.exe mcp` 是无窗口控制台进程，RestartManager 关不掉它，
+    // 而它又占着 CLI 二进制，Setup 会在复制文件前选择 Abort。先释放 CLI
+    // 的文件锁，安装器里的 PrepareToInstall 还会再兜底一次。
     if staged.kind == AssetKind::Installer {
+        terminate_cli_processes();
         return match std::process::Command::new(&staged.path)
             .args(installer_args(&stage_dir()?.join("setup.log")))
             .spawn()

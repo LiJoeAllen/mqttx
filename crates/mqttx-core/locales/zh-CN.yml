@@ -535,6 +535,7 @@
 "update.install_failed": "安装失败：{e}"
 "update.install_later": "下次启动安装"
 "update.install_now": "立即安装"
+"update.installer_note": "安装程序会同时更新 MQTTX 与 mqttx-cli；正在运行的 CLI/MCP 会话会被结束，安装完成后自动重启。"
 "update.not_now": "暂不更新"
 "update.ready": "新版本 v{v} 已下载并通过校验，等待安装"
 "update.ready_body": "新版本 v{v} 已下载完成（已通过 sha256 校验）。"
