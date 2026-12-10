@@ -218,9 +218,7 @@ pub(super) fn render_row(
             ),
         )
         .child(
-            div()
-                .flex_grow(1.2)
-                .min_w(px(0.))
+            column_topic()
                 .overflow_hidden()
                 .text_ellipsis()
                 .text_xs()
@@ -257,9 +255,7 @@ pub(super) fn render_row(
                 }),
         )
         .child(
-            div()
-                .flex_grow(2.0)
-                .min_w(px(0.))
+            column_preview()
                 .overflow_hidden()
                 .text_ellipsis()
                 .text_xs()
@@ -285,6 +281,13 @@ pub(super) fn render_row(
 
 // ─── 列宽（列头与行共用） ─────────────────────────────────────────────────────
 
+/// 可伸缩列：`flex_basis(0)` 不能省。默认 `basis: auto` 会先按单元格内容
+/// 计算基础宽度，列头（短标签）与数据行（长主题/负载）因此得到不同的列边界，
+/// 表现为表头 QoS/大小/负载整体偏移。basis 归零后两边都只按 grow 因子分配。
+fn grow_column(grow: f32) -> gpui_kit::Div {
+    div().flex_grow(grow).flex_basis(px(0.)).min_w(px(0.))
+}
+
 fn column_time() -> gpui_kit::Div {
     div().w(px(80.)).flex_none()
 }
@@ -294,7 +297,7 @@ fn column_dir() -> gpui_kit::Div {
 }
 
 fn column_topic() -> gpui_kit::Div {
-    div().flex_grow(1.2).min_w(px(0.))
+    grow_column(1.2)
 }
 
 fn column_qos() -> gpui_kit::Div {
@@ -306,5 +309,5 @@ fn column_size() -> gpui_kit::Div {
 }
 
 fn column_preview() -> gpui_kit::Div {
-    div().flex_grow(2.0).min_w(px(0.))
+    grow_column(2.0)
 }

@@ -34,10 +34,13 @@ pub(super) fn render_detail(
         }
     };
 
-    // ── 头部：主题 + 复制主题 + 关闭 ──────────────────────────────────────
+    // ── 头部：主题 + 复制主题/负载/详情 + 关闭 ─────────────────────────────
     let topic = record.topic.to_string();
     let record_for_use = record.clone();
+    let copy_payload = record.payload.clone();
+    let copy_detail = details_copy_text(record, true);
     let header = h_flex()
+        .w_full()
         .h_9()
         .px_2()
         .gap_1()
@@ -82,6 +85,38 @@ pub(super) fn render_detail(
                 }),
         )
         .child(
+            Button::new(SharedString::from(format!("detail-copy-payload-{seq}")))
+                .icon(IconName::Copy)
+                .ghost()
+                .xsmall()
+                .tooltip(i18n::t("msg.copy_payload"))
+                .accessibility_label(i18n::t("msg.copy_payload"))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.to_string()));
+                    window.push_notification(
+                        Notification::success(i18n::t("msg.payload_copied")),
+                        cx,
+                    );
+                }),
+        )
+        .child(
+            Button::new(SharedString::from(format!("detail-copy-detail-{seq}")))
+                .icon(IconName::Copy)
+                .ghost()
+                .xsmall()
+                .tooltip(i18n::t("msg.copy_details"))
+                .accessibility_label(i18n::t("msg.copy_details"))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_detail.clone()));
+                    window.push_notification(
+                        Notification::success(i18n::t("msg.details_copied")),
+                        cx,
+                    );
+                }),
+        )
+        .child(
             Button::new(SharedString::from(format!("detail-close-{seq}")))
                 .icon(IconName::Close)
                 .ghost()
@@ -90,8 +125,7 @@ pub(super) fn render_detail(
                 .accessibility_label(i18n::t("msg.detail_close"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    this.clear_selection();
-                    cx.notify();
+                    this.close_detail(cx);
                 })),
         );
 
@@ -101,7 +135,7 @@ pub(super) fn render_detail(
     } else {
         i18n::t("dir.published")
     };
-    let mut meta = h_flex().flex_wrap().gap_1().px_2().py_1();
+    let mut meta = h_flex().w_full().flex_wrap().gap_1().px_2().py_1();
     for (label, tone) in [
         (
             direction_label.to_string(),
@@ -197,47 +231,7 @@ pub(super) fn render_detail(
             }
         }));
 
-    let copy_payload = record.payload.clone();
-    let copy_detail = details_copy_text(record, true);
-    let payload_toolbar = h_flex()
-        .gap_1()
-        .items_center()
-        .child(fmt_group)
-        .child(div().flex_1())
-        .child(
-            Button::new(SharedString::from(format!("detail-copy-payload-{seq}")))
-                .icon(IconName::Copy)
-                .label(i18n::t("msg.payload"))
-                .ghost()
-                .xsmall()
-                .tooltip(i18n::t("msg.copy_payload"))
-                .accessibility_label(i18n::t("msg.copy_payload"))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.to_string()));
-                    window.push_notification(
-                        Notification::success(i18n::t("msg.payload_copied")),
-                        cx,
-                    );
-                }),
-        )
-        .child(
-            Button::new(SharedString::from(format!("detail-copy-detail-{seq}")))
-                .icon(IconName::Copy)
-                .label(i18n::t("msg.details"))
-                .ghost()
-                .xsmall()
-                .tooltip(i18n::t("msg.copy_details"))
-                .accessibility_label(i18n::t("msg.copy_details"))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_detail.clone()));
-                    window.push_notification(
-                        Notification::success(i18n::t("msg.details_copied")),
-                        cx,
-                    );
-                }),
-        );
+    let payload_toolbar = h_flex().w_full().gap_1().items_center().child(fmt_group);
 
     // ── v5 属性 ───────────────────────────────────────────────────────────
     let mut props = v_flex().gap_1().px_2().pb_2();
@@ -295,12 +289,13 @@ pub(super) fn render_detail(
             // Esc 关闭详情（焦点由点行动作交给本面板）
             if ev.keystroke.key == "escape" {
                 cx.stop_propagation();
-                this.clear_selection();
-                cx.notify();
+                this.close_detail(cx);
             }
         }))
         .h_full()
+        .w_full()
         .min_w(px(0.))
+        .overflow_hidden()
         .bg(cx.theme().background)
         .child(header)
         .child(meta)

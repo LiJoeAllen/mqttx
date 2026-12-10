@@ -207,6 +207,8 @@ pub struct ConnectionView {
     detail_format: DetailFormat,
     /// 跟随最新（false = 硬冻结：不追加可见列表，仅累加 paused_incoming）
     paused: bool,
+    /// 暂停是否由“选中消息打开详情”自动触发；关闭详情时据此决定是否恢复跟随
+    auto_paused: bool,
     /// 未跟随期间到达的新消息数（恢复时清零，工具条展示用）
     paused_incoming: u64,
     /// 订阅面板抽屉收起状态（会话内有效）
@@ -332,6 +334,7 @@ impl ConnectionView {
             msg_dir: DirFilter::All,
             detail_format: DetailFormat::Auto,
             paused: false,
+            auto_paused: false,
             paused_incoming: 0,
             subs_collapsed: false,
             publish_collapsed: false,

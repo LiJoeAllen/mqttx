@@ -134,6 +134,9 @@ impl ConnectionView {
         self.detail_record = Some(record);
         self.detail_owner = Some(seq);
         self.detail_format = DetailFormat::Auto;
+        // 只有“本来在跟随”时才算自动暂停：用户手动暂停后选中消息，
+        // 关闭详情不应擅自恢复实时流
+        self.auto_paused = !self.paused;
         self.paused = true;
         cx.notify();
     }
@@ -144,16 +147,28 @@ impl ConnectionView {
         self.detail_record = None;
     }
 
+    /// 关闭详情面板：如果暂停是选中消息触发的，恢复跟随并滚到最新。
+    /// 用户手动按下的暂停不在此列，保持冻结。
+    pub(super) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection();
+        if self.auto_paused {
+            self.auto_paused = false;
+            self.set_following(true, cx);
+        }
+    }
+
     /// 切换「跟随最新」：开启恢复实时并滚到最新；关闭进入硬冻结。
     pub(super) fn set_following(&mut self, on: bool, cx: &mut Context<Self>) {
         if on {
             self.paused = false;
+            self.auto_paused = false;
             self.paused_incoming = 0;
             // 强制重建：冻结期间到达的消息只进了环形缓冲，没有追加进可见列表
             self.rebuild_visible(true, cx);
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         } else {
             self.paused = true;
+            self.auto_paused = false;
         }
         cx.notify();
     }
@@ -161,6 +176,7 @@ impl ConnectionView {
     /// 过滤变化（搜索输入 / 方向 / 订阅过滤）：取消暂停并回到最新。
     pub(super) fn on_filter_changed(&mut self, cx: &mut Context<Self>) {
         self.paused = false;
+        self.auto_paused = false;
         self.paused_incoming = 0;
         // 过滤键变化时 rebuild 自身会重建；键未变时保留增量列表即可
         self.rebuild_visible(false, cx);
@@ -309,19 +325,30 @@ impl ConnectionView {
         let list = list::render_list(self, cx).into_any_element();
         // 选中消息时右侧展开详情；未选中时列表占满宽度
         let body = if let Some(record) = self.detail_record.clone() {
-            h_resizable(SharedString::from(format!("msg-split-{}", self.conn_id)))
-                .with_state(&self.split_state)
+            // 分栏必须放在有确定宽度的容器里：直接作为 flex 子项时，
+            // 面板组的 size_full 会被两个默认宽度撑开，
+            // 详情面板右侧的复制/关闭按钮被挤出窗口。
+            // 默认宽度收敛到常见窗口内（480+420），其余空间由组件按比例分配。
+            div()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.))
+                .h_full()
                 .child(
-                    resizable_panel()
-                        .size(px(600.))
-                        .size_range(px(360.)..px(1200.))
-                        .child(list),
-                )
-                .child(
-                    resizable_panel()
-                        .size(px(380.))
-                        .size_range(px(280.)..px(720.))
-                        .child(detail::render_detail(self, &record, cx)),
+                    h_resizable(SharedString::from(format!("msg-split-{}", self.conn_id)))
+                        .with_state(&self.split_state)
+                        .child(
+                            resizable_panel()
+                                .size(px(480.))
+                                .size_range(px(280.)..px(1200.))
+                                .child(list),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(420.))
+                                .size_range(px(260.)..px(720.))
+                                .child(detail::render_detail(self, &record, cx)),
+                        ),
                 )
                 .into_any_element()
         } else {

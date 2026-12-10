@@ -120,6 +120,18 @@ pub struct TopicTreeNode {
     pub last_seen_ms: Option<i64>,
 }
 
+impl TopicTreeNode {
+    /// 渲染用名称。空段只可能来自首尾的 `/`（根节点或 `/topic/` 这类订阅），
+    /// 直接渲染空串会出现只有操作按钮、没有标签的“幽灵行”；统一显示为 `/`。
+    pub fn display_segment(&self) -> &str {
+        if self.segment.is_empty() {
+            "/"
+        } else {
+            &self.segment
+        }
+    }
+}
+
 /// 构建某连接的订阅树。`subs` 是该连接的订阅；`stats` 是该连接的实际主题统计。
 pub fn build_topic_tree(subs: &[Subscription], stats: Option<&TopicStats>) -> Vec<TopicTreeNode> {
     let mut root = Builder::default();
@@ -429,6 +441,29 @@ mod tests {
         }
         assert_eq!(node.path, "/charging/c2s/");
         assert_eq!(node.subscription.as_ref().unwrap().topic, "/charging/c2s/");
+    }
+
+    // 空段只在首尾斜杠处出现：根节点与 `/topic/` 订阅的尾节点。渲染层若直接
+    // 用 segment 作标签，会得到一行只有颜色/启停/编辑/退订按钮、没有文字的
+    // “幽灵行”。统一显示为 `/`。
+    #[test]
+    fn empty_segments_display_as_slash() {
+        let subs = vec![sub("/charging/c2s/")];
+        let roots = build_topic_tree(&subs, None);
+        let root = &roots[0];
+        assert!(root.segment.is_empty());
+        assert_eq!(root.display_segment(), "/");
+        let mut node = root;
+        while let Some(child) = node.children.first() {
+            node = child;
+        }
+        assert!(node.segment.is_empty());
+        assert_eq!(node.display_segment(), "/");
+        assert_eq!(node.path, "/charging/c2s/");
+
+        let normal = build_topic_tree(&[sub("/charging/c2s")], None);
+        assert_eq!(normal[0].display_segment(), "/");
+        assert_eq!(normal[0].children[0].display_segment(), "charging");
     }
 
     // `/#` 的订阅节点路径必须等于订阅过滤器，否则统计归属按 topic 找不到

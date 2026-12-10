@@ -529,6 +529,8 @@ impl Render for SettingsDialog {
                     .child(
                         v_flex()
                             .gap_1()
+                            .flex_1()
+                            .min_w(px(0.))
                             .child(div().text_sm().child(i18n::t("settings.mcp_bridge")))
                             .child(
                                 div()
@@ -540,6 +542,7 @@ impl Render for SettingsDialog {
                     .child(
                         Switch::new("mcp-bridge")
                             .checked(self.mcp_bridge_enabled)
+                            .flex_none()
                             .accessibility_label(i18n::t("settings.mcp_bridge"))
                             .on_change(cx.listener(|this, v, _, cx| {
                                 this.mcp_bridge_enabled = *v;

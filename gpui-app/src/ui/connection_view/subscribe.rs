@@ -162,6 +162,8 @@ impl ConnectionView {
         self.sub_retain_handling.update(cx, |s, cx| {
             s.set_selected_index(Some(IndexPath::new(0)), window, cx)
         });
+        // 编辑态会强制展开高级选项；取消/提交新增后收起，避免空表单位置残留
+        self.sub_show_advanced = false;
     }
 
     // ── 订阅 / 发布动作 ─────────────────────────────────────────────────────
@@ -780,7 +782,7 @@ impl ConnectionView {
                             .text_color(muted_fg)
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(node.segment.clone()),
+                            .child(node.display_segment().to_string()),
                     ),
             )
             .children(Self::render_traffic(
@@ -892,7 +894,9 @@ impl ConnectionView {
         let topic = sub.topic.clone();
         let sub_id = sub.id.clone();
         let alias = sub.alias.clone().filter(|a| !a.trim().is_empty());
-        let primary = alias.clone().unwrap_or_else(|| node.segment.clone());
+        let primary = alias
+            .clone()
+            .unwrap_or_else(|| node.display_segment().to_string());
 
         // 颜色按钮：已设色显示色点，未设显示灰色「+」
         let color_btn = {
