@@ -148,7 +148,7 @@ pub fn build_topic_tree(subs: &[Subscription], stats: Option<&TopicStats>) -> Ve
     let mut roots: Vec<TopicTreeNode> = root
         .children
         .into_values()
-        .map(|child| child.into_node(String::new(), &mut attached))
+        .map(|child| child.into_node(None, &mut attached))
         .collect();
     sort_nodes(&mut roots);
     roots
@@ -196,13 +196,15 @@ impl Builder {
 
     fn into_node(
         self,
-        parent_path: String,
+        parent_path: Option<String>,
         attached: &mut HashMap<String, Attach>,
     ) -> TopicTreeNode {
-        let path = if parent_path.is_empty() {
-            self.segment.clone()
-        } else {
-            format!("{parent_path}/{}", self.segment)
+        // 顶层节点没有父路径；其余节点必须连父路径一起拼接，即使父路径是
+        // 空串（以 '/' 开头的主题首段为空），否则 "/charging" 会被拼成
+        // "charging"，前缀过滤与统计归属都会失配。
+        let path = match parent_path {
+            None => self.segment.clone(),
+            Some(parent) => format!("{parent}/{}", self.segment),
         };
         let mut attach = attached.remove(&path).unwrap_or_default();
         attach
@@ -211,7 +213,7 @@ impl Builder {
         let mut children: Vec<TopicTreeNode> = self
             .children
             .into_values()
-            .map(|child| child.into_node(path.clone(), attached))
+            .map(|child| child.into_node(Some(path.clone()), attached))
             .collect();
         sort_nodes(&mut children);
 
@@ -391,5 +393,56 @@ mod tests {
             .map(|n| n.segment.as_str())
             .collect();
         assert_eq!(names, vec!["b", "+", "#"]);
+    }
+
+    // 以 '/' 开头的主题在按层级拆分时首段是空字符串。路径拼接若把空首段
+    // 丢掉，前缀行会生成 `charging/#` 这类过滤器——点击后过滤不到任何
+    // `/charging/...` 消息，消息流表现为「没有匹配的消息」。
+    #[test]
+    fn leading_slash_topics_keep_root_segment_in_paths() {
+        let subs = vec![sub("/charging/c2s/"), sub("/charging/s2c/")];
+        let roots = build_topic_tree(&subs, None);
+        let root = roots
+            .iter()
+            .find(|n| n.segment.is_empty())
+            .expect("以 '/' 开头的订阅应有空首段根节点");
+        assert_eq!(root.path, "");
+        let charging = root
+            .children
+            .iter()
+            .find(|n| n.segment == "charging")
+            .expect("charging 前缀节点");
+        assert_eq!(charging.path, "/charging");
+        assert!(topic_matches(
+            &format!("{}/#", charging.path),
+            "/charging/c2s/867591089250377"
+        ));
+    }
+
+    #[test]
+    fn trailing_slash_subscription_path_equals_topic() {
+        let subs = vec![sub("/charging/c2s/")];
+        let roots = build_topic_tree(&subs, None);
+        let mut node = &roots[0];
+        while let Some(child) = node.children.first() {
+            node = child;
+        }
+        assert_eq!(node.path, "/charging/c2s/");
+        assert_eq!(node.subscription.as_ref().unwrap().topic, "/charging/c2s/");
+    }
+
+    // `/#` 的订阅节点路径必须等于订阅过滤器，否则统计归属按 topic 找不到
+    // 对应节点，实际主题不会挂到 `#` 下（流量徽标与计数丢失）。
+    #[test]
+    fn hash_subscription_attaches_observed_topics() {
+        let subs = vec![sub("/#")];
+        let mut stats = TopicStats::default();
+        stats.record("/locker/c2s/heartbeat", 1_000);
+        let roots = build_topic_tree(&subs, Some(&stats));
+        let root = roots.iter().find(|n| n.segment.is_empty()).unwrap();
+        let hash = root.children.iter().find(|n| n.segment == "#").unwrap();
+        assert_eq!(hash.path, "/#");
+        assert_eq!(hash.observed_children.len(), 1);
+        assert_eq!(hash.count, 1);
     }
 }
