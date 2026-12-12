@@ -4,7 +4,7 @@ members = ["app", "crates/mqttx-core", "crates/mqttx-cli"]
 
 [workspace.package]
 edition = "2024"
-version = "1.8.0"
+version = "1.8.1"
 
 [profile.release]
 codegen-units = 1
