@@ -4,7 +4,7 @@ members = ["gpui-app", "crates/mqttx-core", "crates/mqttx-cli"]
 
 [workspace.package]
 edition = "2024"
-version = "1.6.0"
+version = "1.7.0"
 
 [profile.release]
 codegen-units = 1
