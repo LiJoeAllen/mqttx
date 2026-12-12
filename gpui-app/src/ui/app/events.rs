@@ -289,6 +289,12 @@ impl MqttXApp {
         self.logs.push_back(Arc::new(entry));
     }
 
+    /// 应用级事件落盘（桥接 / OTA / 预设等非引擎事件）。
+    /// `connection_id` 留空，文件行以 `app/` 前缀区分来源（引擎事件为 `连接名/`）。
+    pub(crate) fn app_log(&mut self, level: LogLevel, event: &str, message: String) {
+        self.log("", level, event, message);
+    }
+
     /// 追加写入按日切分的日志文件 `mqttx-YYYY-MM-DD.log`。
     /// 文件句柄按日期缓存复用，只有跨日或写失败后才重新打开；
     /// 失败只在首次 eprintln 一次后保持静默（成功一次即复位，便于恢复后再次提示），
@@ -311,11 +317,13 @@ impl MqttXApp {
     }
 
     /// 打开（或复用按日缓存的）日志文件并追加一行。
-    /// 文件套 BufWriter：高频消息流下每条日志不再触发多次落盘 syscall；
-    /// 跨日重开/出错关句柄时随 drop 自动 flush。
+    /// 文件以 append 模式缓存句柄，**每行一次 `write_all`（单次 WriteFile）**：
+    /// append 句柄的单次写入在 Windows 上按 FILE_APPEND_DATA 语义相对原子，
+    /// 且不经过 BufWriter 的 8KB 批量边界——批量缓冲会把一行劈成多次落盘，
+    /// 双实例并行时就会出现「半行 + 他人整行」的交错日志（实测缺陷）。
+    /// 消息内的换行一律折为空格，保证行语义恒定。
     fn append_log_line(&mut self, entry: &LogEntry) -> std::io::Result<()> {
         use chrono::TimeZone as _;
-        use std::io::Write as _;
 
         let ts = chrono::Local
             .timestamp_millis_opt(entry.timestamp)
@@ -334,24 +342,31 @@ impl MqttXApp {
                 .create(true)
                 .append(true)
                 .open(path)?;
-            self.log_file = Some((day, std::io::BufWriter::new(file)));
+            self.log_file = Some((day, file));
         }
-        // 连接名查不到时回退为 id，保证行格式恒定
-        let conn = self
+        // 连接名查不到时回退为 id，保证行格式恒定；无连接的 app 级事件用 `app/` 前缀
+        let source = match self
             .connections
             .iter()
             .find(|c| c.id == entry.connection_id)
             .map(|c| c.name.as_str())
-            .unwrap_or(entry.connection_id.as_str());
+        {
+            Some(name) => format!("{name}/"),
+            None if entry.connection_id.is_empty() => "app/".to_string(),
+            None => format!("{}/", entry.connection_id),
+        };
         let file = &mut self.log_file.as_mut().expect("上方已确保日志句柄存在").1;
-        writeln!(
+        let message = entry.message.replace('\n', " ");
+        write_all_line(
             file,
-            "{} [{}] {}/{}: {}",
-            ts.format("%Y-%m-%d %H:%M:%S%.3f"),
-            entry.level.label(),
-            conn,
-            entry.event,
-            entry.message
+            format!(
+                "{} [{}] {}{}: {}",
+                ts.format("%Y-%m-%d %H:%M:%S%.3f"),
+                entry.level.label(),
+                source,
+                entry.event,
+                message
+            ),
         )
     }
 
@@ -367,4 +382,13 @@ impl MqttXApp {
     }
 
     // ── 连接 CRUD / 生命周期 ──────────────────────────────────────────────
+}
+
+/// 单次 `write_all` 追加一行（含换行）：一次调用 ≈ 一次落盘 syscall，
+/// 配合 append 句柄的 FILE_APPEND_DATA 语义把交错概率压到最低。
+fn write_all_line(file: &mut std::fs::File, line: String) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut bytes = line.into_bytes();
+    bytes.push(b'\n');
+    file.write_all(&bytes)
 }

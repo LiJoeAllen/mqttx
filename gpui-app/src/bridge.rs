@@ -47,6 +47,13 @@ pub struct BridgeRuntime {
     _dispatcher: gpui_kit::Task<()>,
 }
 
+impl BridgeRuntime {
+    /// 桥接监听端口（写入持久化日志用）。
+    pub(crate) fn port(&self) -> u16 {
+        self._server.port()
+    }
+}
+
 pub fn start(
     weak: WeakEntity<MqttXApp>,
     bridge_path: std::path::PathBuf,

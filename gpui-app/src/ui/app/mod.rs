@@ -131,7 +131,7 @@ pub struct MqttXApp {
     /// 原生文件对话框进行中标记（对话框阻塞后台线程，防止重复弹出）
     file_dialog_open: bool,
     /// 按日期缓存的日志文件句柄（日期, 文件），避免每条日志都重新打开文件
-    log_file: Option<(String, std::io::BufWriter<std::fs::File>)>,
+    log_file: Option<(String, std::fs::File)>,
     /// 变量落盘防抖：编辑期间置脏，停顿 500ms 后由 vars 泵统一写盘
     variables_dirty: bool,
     /// 变量落盘防抖触发通道（引擎定时器到点后发令）
@@ -345,8 +345,15 @@ impl MqttXApp {
                 async move |_this, cx: &mut gpui_kit::AsyncWindowContext| {
                     match rx.recv().await {
                         Ok(Ok(Some(staged))) => {
-                            weak.update_in(cx, |_app, window, cx| {
+                            weak.update_in(cx, |app, window, cx| {
+                                app.app_log(
+                                    crate::model::LogLevel::Info,
+                                    "ota.staged_auto",
+                                    i18n::tf("log.ota.staged_auto", &[("v", &staged.version)]),
+                                );
+                                let app_entity = cx.entity();
                                 window.open_dialog(cx, move |dialog, _, _cx| {
+                                    let app_entity = app_entity.clone();
                                     let staged = staged.clone();
                                     let staged_skip = staged.clone();
                                     let staged_consent = staged.clone();
@@ -405,18 +412,43 @@ impl MqttXApp {
                                                         .primary()
                                                         .on_click(move |_, window, cx| {
                                                             window.close_dialog(cx);
-                                                            if let Err(e) =
-                                                                update::install_staged(&staged)
-                                                            {
-                                                                window.push_notification(
-                                                                    Notification::error(i18n::tf(
-                                                                        "update.install_failed",
-                                                                        &[("e", &e)],
-                                                                    )),
-                                                                    cx,
-                                                                );
-                                                            } else {
-                                                                cx.quit();
+                                                            let install =
+                                                                update::install_staged(&staged);
+                                                            if let Err(e) = &install {
+                                                                app_entity.update(cx, |app, _cx| {
+                                                                    app.app_log(
+                                                                        crate::model::LogLevel::Error,
+                                                                        "ota.install_failed",
+                                                                        i18n::tf(
+                                                                            "log.ota.install_failed",
+                                                                            &[("v", &staged.version), ("e", e)],
+                                                                        ),
+                                                                    );
+                                                                });
+                                                            }
+                                                            match install {
+                                                                Err(e) => {
+                                                                    window.push_notification(
+                                                                        Notification::error(i18n::tf(
+                                                                            "update.install_failed",
+                                                                            &[("e", &e)],
+                                                                        )),
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                Ok(()) => {
+                                                                    app_entity.update(cx, |app, _cx| {
+                                                                        app.app_log(
+                                                                            crate::model::LogLevel::Info,
+                                                                            "ota.install_now",
+                                                                            i18n::tf(
+                                                                                "log.ota.install_now",
+                                                                                &[("v", &staged.version)],
+                                                                            ),
+                                                                        );
+                                                                    });
+                                                                    cx.quit();
+                                                                }
                                                             }
                                                         }),
                                                 ),
@@ -691,12 +723,25 @@ impl MqttXApp {
             crate::update::current_version().to_string(),
             cx,
         )?;
+        let port = runtime.port();
         self.bridge = Some(runtime);
+        self.app_log(
+            crate::model::LogLevel::Info,
+            "bridge.started",
+            i18n::tf("log.bridge.started", &[("port", &port.to_string())]),
+        );
         Ok(())
     }
 
     pub(crate) fn stop_bridge(&mut self) {
-        self.bridge = None;
+        // 未启动过就不记日志，避免开关保存路径的噪音
+        if self.bridge.take().is_some() {
+            self.app_log(
+                crate::model::LogLevel::Info,
+                "bridge.stopped",
+                i18n::t("log.bridge.stopped").to_string(),
+            );
+        }
     }
 
     // ── 引擎事件 ──────────────────────────────────────────────────────────

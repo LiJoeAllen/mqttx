@@ -68,6 +68,8 @@ enum UpdateUi {
 
 struct SettingsDialog {
     engine: Arc<MqttEngine>,
+    /// 宿主 app：更新链路的持久化日志经由它落盘
+    app: Entity<MqttXApp>,
     theme: Entity<SelectState<OptionDelegate>>,
     /// 官方捆绑预设选择（"Linear" + 38 个注册名），与外观模式互斥
     theme_preset: Entity<SelectState<OptionDelegate>>,
@@ -90,13 +92,14 @@ struct SettingsDialog {
 impl SettingsDialog {
     fn new(
         engine: Arc<MqttEngine>,
+        app: Entity<MqttXApp>,
         initial: AppSettings,
         preset_names: Vec<String>,
-        data_dir: PathBuf,
-        log_dir: PathBuf,
+        dirs: (PathBuf, PathBuf),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (data_dir, log_dir) = dirs;
         let theme_idx = match initial.theme {
             ThemeModePref::System => 0,
             ThemeModePref::Light => 1,
@@ -120,6 +123,7 @@ impl SettingsDialog {
         };
         Self {
             engine,
+            app,
             preset_names,
             theme: make_select(&theme_labels(), theme_idx, window, cx),
             theme_preset: preset_select,
@@ -149,7 +153,16 @@ impl SettingsDialog {
                 .unwrap_or(Err(i18n::t("update.task_lost").to_string()));
             this.update_in(cx, |s, _window, cx| {
                 s.update = match result {
-                    Ok(Some(info)) => UpdateUi::Available(Box::new(info)),
+                    Ok(Some(info)) => {
+                        s.app.update(cx, |app, _cx| {
+                            app.app_log(
+                                crate::model::LogLevel::Info,
+                                "ota.found",
+                                i18n::tf("log.ota.found", &[("v", &info.version)]),
+                            );
+                        });
+                        UpdateUi::Available(Box::new(info))
+                    }
                     Ok(None) => UpdateUi::UpToDate,
                     Err(e) => UpdateUi::Failed(e),
                 };
@@ -168,6 +181,7 @@ impl SettingsDialog {
         cx.notify();
         let (prog_tx, prog_rx) = smol::channel::unbounded();
         let info = info.clone();
+        let version = info.version.clone();
         let rx: smol::channel::Receiver<Result<update::StagedUpdate, String>> =
             self.engine.run_blocking(move || {
                 update::download_and_stage(&info, &|d, t| {
@@ -188,6 +202,22 @@ impl SettingsDialog {
                 .await
                 .unwrap_or(Err(i18n::t("update.task_lost").to_string()));
             this.update_in(cx, |s, _window, cx| {
+                match &result {
+                    Ok(_) => s.app.update(cx, |app, _cx| {
+                        app.app_log(
+                            crate::model::LogLevel::Info,
+                            "ota.staged_manual",
+                            i18n::tf("log.ota.staged_manual", &[("v", &version)]),
+                        );
+                    }),
+                    Err(e) => s.app.update(cx, |app, _cx| {
+                        app.app_log(
+                            crate::model::LogLevel::Error,
+                            "ota.download_failed",
+                            i18n::tf("log.ota.download_failed", &[("v", &version), ("e", e)]),
+                        );
+                    }),
+                }
                 s.update = match result {
                     Ok(staged) => UpdateUi::ReadyToInstall(Box::new(staged)),
                     Err(e) => UpdateUi::Failed(e),
@@ -760,7 +790,15 @@ pub fn open(app: Entity<MqttXApp>, window: &mut Window, cx: &mut App) {
         )
     };
     let dialog_view: Entity<SettingsDialog> = cx.new(|cx| {
-        SettingsDialog::new(engine, initial, preset_names, data_dir, log_dir, window, cx)
+        SettingsDialog::new(
+            engine,
+            app.clone(),
+            initial,
+            preset_names,
+            (data_dir, log_dir),
+            window,
+            cx,
+        )
     });
     let app_save = app.clone();
     window.open_dialog(cx, move |dialog, _window, _cx| {
