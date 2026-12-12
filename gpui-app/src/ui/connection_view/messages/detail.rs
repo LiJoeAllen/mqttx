@@ -245,7 +245,7 @@ pub(super) fn render_detail(
         props = props
             .child(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .font_semibold()
                     .child(i18n::t("preset.user_props")),
             )
@@ -313,7 +313,7 @@ pub(super) fn render_detail(
                 .border_color(border)
                 .overflow_y_scrollbar()
                 .font_family(mono.clone())
-                .text_xs()
+                .text_sm()
                 .child(SharedString::from(detail_text)),
         )
         .when(

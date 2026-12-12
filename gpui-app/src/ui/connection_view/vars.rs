@@ -121,7 +121,7 @@ impl ConnectionView {
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_semibold()
                             .child(i18n::tf("var.section", &[("n", &self.var_rows.len())])),
                     )

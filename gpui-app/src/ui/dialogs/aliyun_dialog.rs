@@ -265,7 +265,7 @@ impl Render for AliyunDialog {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_semibold()
                             .child(i18n::t("aliyun.saved_presets")),
                     )

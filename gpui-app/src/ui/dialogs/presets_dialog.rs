@@ -739,7 +739,7 @@ impl Render for PresetsDialog {
             list = list.child(
                 v_flex().p_3().items_center().child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(muted)
                         .child(i18n::t("pub.preset_no_match")),
                 ),
@@ -756,7 +756,7 @@ impl Render for PresetsDialog {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(muted)
                             .text_center()
                             .child(i18n::t("preset.empty")),
@@ -846,7 +846,7 @@ impl Render for PresetsDialog {
             .gap_2()
             .child(field(i18n::t("aliyun.preset_name"), Input::new(&self.name)))
             .when_some(self.name_error.clone(), |v, err| {
-                v.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                v.child(div().text_sm().text_color(cx.theme().danger).child(err))
             })
             .child(field(
                 i18n::t("pub.topic_placeholder"),
@@ -878,7 +878,7 @@ impl Render for PresetsDialog {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().text_xs().child(i18n::t("common.retain"))),
+                            .child(div().text_sm().child(i18n::t("common.retain"))),
                     )
                     .child(
                         div().flex_1().min_w(px(0.)).child(field(

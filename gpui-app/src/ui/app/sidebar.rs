@@ -168,7 +168,7 @@ impl MqttXApp {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(i18n::t("sidebar.empty")),
                 )
@@ -192,7 +192,7 @@ impl MqttXApp {
                 .p_4()
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(i18n::t("sidebar.no_match")),
                 )

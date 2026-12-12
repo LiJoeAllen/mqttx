@@ -692,7 +692,7 @@ impl ConnectionView {
                                     cx.notify();
                                 })),
                         )
-                        .child(div().text_xs().child(i18n::t("common.retain"))),
+                        .child(div().text_sm().child(i18n::t("common.retain"))),
                 )
                 .when(has_v5, |h| {
                     h.child(

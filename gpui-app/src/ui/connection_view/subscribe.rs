@@ -492,7 +492,7 @@ impl ConnectionView {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().text_xs().child(i18n::t("sub.no_local"))),
+                            .child(div().text_sm().child(i18n::t("sub.no_local"))),
                     )
                     .child(
                         h_flex()
@@ -508,7 +508,7 @@ impl ConnectionView {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().text_xs().child(i18n::t("sub.rap"))),
+                            .child(div().text_sm().child(i18n::t("sub.rap"))),
                     )
                     .child(div().w(px(150.)).child(field(
                         i18n::t("sub.retain_handling"),
@@ -549,7 +549,7 @@ impl ConnectionView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .text_center()
                             .child(i18n::t("sub.empty_hint")),

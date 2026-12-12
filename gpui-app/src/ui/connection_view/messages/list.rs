@@ -13,8 +13,9 @@ use crate::ui::widgets::format_time;
 use super::super::util::pick_subscription_color;
 use super::*;
 
-/// 行高固定 28px：单行扫读，负载细节在右侧详情面板查看。
-pub(super) const ROW_HEIGHT: f32 = 28.0;
+/// 行高固定 32px：单行扫读并留出一档呼吸感（正文 sm / 元数据 xs），
+/// 负载细节在右侧详情面板查看。
+pub(super) const ROW_HEIGHT: f32 = 32.0;
 
 /// 列头 + 虚拟滚动列表；空列表渲染空状态。
 pub(super) fn render_list(
@@ -221,7 +222,7 @@ pub(super) fn render_row(
             column_topic()
                 .overflow_hidden()
                 .text_ellipsis()
-                .text_xs()
+                .text_sm()
                 .font_family(mono.clone())
                 .when_some(sub_color, |t, hue| t.text_color(hue_color(hue)))
                 .child(record.topic.to_string()),
@@ -258,7 +259,7 @@ pub(super) fn render_row(
             column_preview()
                 .overflow_hidden()
                 .text_ellipsis()
-                .text_xs()
+                .text_sm()
                 .text_color(muted)
                 .font_family(mono.clone())
                 .child(record.preview.to_string()),

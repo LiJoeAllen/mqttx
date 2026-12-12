@@ -148,7 +148,7 @@ impl Render for SavePresetDialog {
                     .rounded_md()
                     .bg(danger.alpha(0.1))
                     .text_color(danger)
-                    .text_xs()
+                    .text_sm()
                     .child(err),
             );
         }

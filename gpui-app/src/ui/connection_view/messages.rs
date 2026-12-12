@@ -703,7 +703,7 @@ impl ConnectionView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(i18n::t("msg.no_logs")),
                     ),
@@ -740,7 +740,7 @@ impl ConnectionView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .flex_1()
                             .min_w(px(0.))
                             .font_family(cx.theme().mono_font_family.clone())
@@ -763,9 +763,8 @@ impl ConnectionView {
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .font_semibold()
                             .child(i18n::t("msg.log_title")),
                     ),
             )

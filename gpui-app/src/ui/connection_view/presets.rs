@@ -214,7 +214,7 @@ impl Render for PresetPicker {
                 v_flex()
                     .p_3()
                     .items_center()
-                    .child(div().text_xs().text_color(muted).child(empty_text)),
+                    .child(div().text_sm().text_color(muted).child(empty_text)),
             );
         }
         for (i, p) in list.iter().enumerate() {

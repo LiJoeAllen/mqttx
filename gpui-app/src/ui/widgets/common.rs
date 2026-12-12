@@ -26,11 +26,11 @@ pub fn field_ex(
             h_flex()
                 .gap_0p5()
                 .items_baseline()
-                .child(div().text_xs().child(label.into()))
+                .child(div().text_sm().child(label.into()))
                 .children(required.then(|| div().text_xs().text_color(danger).child("*"))),
         )
         .child(control)
-        .children(error.map(|e| div().text_xs().text_color(danger).child(e)))
+        .children(error.map(|e| div().text_sm().text_color(danger).child(e)))
 }
 
 // ─── 状态颜色 ────────────────────────────────────────────────────────────────
