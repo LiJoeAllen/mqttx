@@ -161,10 +161,10 @@ pub struct MqttXApp {
     pub(crate) pending_preset: Option<crate::bridge::PendingPreset>,
     /// 主窗口句柄：桥接线程用它弹确认框（单窗口应用，new 时锁定）
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
-    /// clientId 占用（SessionTakenOver）已提示过的连接：**本会话内每条连接
-    /// 至多弹一次**，集合无任何复位路径——互踢拉锯中的短暂 Connected 与
-    /// 再次被踢都不会重新弹窗
-    takeover_prompted: std::collections::HashSet<String>,
+    /// clientId 占用（SessionTakenOver）已弹过确认的连接：**取消后本会话
+    /// 永不再弹**；「确认改随机」时移除记录以重新允许下一次提示。弹窗时
+    /// 悲观插入——对话框开着期间与取消后的再次被踢都不会重复弹
+    takeover_declined: std::collections::HashSet<String>,
 }
 
 impl MqttXApp {
@@ -713,7 +713,7 @@ impl MqttXApp {
             agent_subs: Vec::new(),
             pending_preset: None,
             window_handle: window.window_handle(),
-            takeover_prompted: std::collections::HashSet::new(),
+            takeover_declined: std::collections::HashSet::new(),
         }
     }
 

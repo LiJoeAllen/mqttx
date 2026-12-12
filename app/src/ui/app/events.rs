@@ -42,17 +42,18 @@ impl MqttXApp {
                 self.statuses.insert(connection_id.clone(), status);
                 // SessionTakenOver = broker 判定 clientId 被其他客户端占用：
                 // 引擎的自动重连会与占用者互相踢，形成拉锯（日志可见每秒级
-                // 的「重连→被踢」循环）。**绝对不重复弹窗**：每个应用会话内
-                // 每条连接至多弹一次——集合去重后不因 Connected/再次被踢而
-                // 复位（拉锯中重连成功只是短暂 Connected，任何状态复位都会
-                // 让确认框随互踢循环反复弹出）。改用随机 ID 可永久摆脱。
+                // 的「重连→被踢」循环）。弹窗语义：**取消后本会话永不再弹；
+                // 确认改随机后允许再次提示**（提示时悲观插入已询问集合——
+                // 对话框开着期间与取消后的再次被踢都不重复弹；仅确认接受
+                // 才移除记录）。任何按状态复位的设计都会让确认框随互踢
+                // 循环反复弹出。
                 let takeover = status == ConnectionStatus::Error
                     && error
                         .as_deref()
                         .is_some_and(|e| e.contains("SessionTakenOver"))
-                    && !self.takeover_prompted.contains(&connection_id);
+                    && !self.takeover_declined.contains(&connection_id);
                 if takeover {
-                    self.takeover_prompted.insert(connection_id.clone());
+                    self.takeover_declined.insert(connection_id.clone());
                 }
                 match error {
                     Some(e) => {
@@ -455,7 +456,9 @@ impl MqttXApp {
                         let vars = app.variables.clone();
                         render_will_templates(&mut cfg, &vars);
                         app.engine.connect(cfg);
-                        // 保留已提示记录：本会话内该连接不再重复弹窗
+                        // 确认接受：移除已询问记录，重新允许下一次提示
+                        //（改随机后极罕见的再次占用也能再次弹窗）
+                        app.takeover_declined.remove(&conn_id);
                         true
                     });
                     true
