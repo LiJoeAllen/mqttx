@@ -203,7 +203,7 @@ mod tests {
         // 语言包迁入 core 后，调用点分布在 core / 桌面应用 / CLI 三处。
         let roots = [
             manifest.join("src"),
-            manifest.join("../../gpui-app/src"),
+            manifest.join("../../app/src"),
             manifest.join("../mqttx-cli/src"),
         ];
         let mut files = Vec::new();

@@ -162,7 +162,7 @@ jobs:
             /DBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx.exe" `
             /DCliBinaryPath="$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\mqttx-cli.exe" `
             /DSetupOutputDir="$env:GITHUB_WORKSPACE\dist-setup" `
-            "$env:GITHUB_WORKSPACE\gpui-app\installer\mqttx.iss"
+            "$env:GITHUB_WORKSPACE\app\installer\mqttx.iss"
 
       - name: Stage artifact
         shell: bash

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["gpui-app", "crates/mqttx-core", "crates/mqttx-cli"]
+members = ["app", "crates/mqttx-core", "crates/mqttx-cli"]
 
 [workspace.package]
 edition = "2024"

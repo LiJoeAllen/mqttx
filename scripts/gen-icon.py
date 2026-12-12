@@ -4,7 +4,7 @@ from pathlib import Path
 
 # 输出锚定在仓库根下：不依赖启动时的 CWD
 REPO = Path(__file__).resolve().parent.parent
-ICON = REPO / "gpui-app" / "resources" / "icon.ico"
+ICON = REPO / "app" / "resources" / "icon.ico"
 
 PRIMARY = (0x5e, 0x6a, 0xd2)   # Linear 主紫
 FG      = (0xff, 0xff, 0xff)   # primary_foreground

@@ -3,7 +3,7 @@
 使用 **Rust + [gpui-kit](https://github.com/longbridge/gpui-kit)**（基于 [GPUI](https://github.com/zed-industries/zed)）重写的 MQTT 调试客户端，对标官方 [MQTTX](https://mqttx.app)。
 纯 Rust 实现：MQTT 引擎、数据持久化与原生 UI 同属一个轻量二进制，无 Electron/WebView 运行时。
 
-> 早期 Tauri + Vue 实现已归档到 [`tauri-legacy`](../../archive/tauri-legacy.tar.gz) 分支，本项目仅维护 `gpui-app/` 原生实现。
+> 早期 Tauri + Vue 实现已归档到 [`tauri-legacy`](../../archive/tauri-legacy.tar.gz) 分支，本项目仅维护 `app/` 原生实现。
 
 ## 功能特性
 
@@ -53,7 +53,7 @@
 每个文件与目录单一职责；模块门面（`mod.rs`）只做聚合导出与再分派。
 
 ```
-gpui-app/
+app/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs              # 入口：Sentry 初始化、创建窗口、挂载 gpui-kit Root
@@ -154,7 +154,7 @@ MQTTX_LIVE=1 cargo test -p mqttx-desktop --test engine_live -- --ignored
 
 推送 `v*` tag 即触发 [.github/workflows/release.yml](.github/workflows/release.yml)：
 
-1. 版本一致性校验：tag 必须等于 `v` + `gpui-app/Cargo.toml` 的版本，否则整条流水线失败
+1. 版本一致性校验：tag 必须等于 `v` + `app/Cargo.toml` 的版本，否则整条流水线失败
 2. 单元测试（`--lib --tests`，集成测试只编译不执行）
 3. Linux + Windows + macOS 三平台 release 构建（产物重命名为
    `mqttx-v<ver>-<target>-mqttx[.exe]` 并生成 `.sha256` 侧车；macOS 仅
@@ -178,7 +178,7 @@ MQTTX_LIVE=1 cargo test -p mqttx-desktop --test engine_live -- --ignored
 
 ## OTA 更新源与镜像兜底
 
-应用内 OTA 的发现与下载都带多级兜底（`gpui-app/src/update/`）：
+应用内 OTA 的发现与下载都带多级兜底（`app/src/update/`）：
 
 - **发现链**：GitHub API → GitHub Releases 页面 302 → Gitee 列表 API（免认证）→
   Gitee Releases 页面 302。GitHub 被限流（60 次/h/IP）或不可达时自动降级。
@@ -240,7 +240,7 @@ Windows 提供 Inno Setup 安装包（`mqttx-v<ver>-x86_64-pc-windows-msvc-setup
   （如 `unins000.exe /VERYSILENT /REMOVEDATA`）彻底删除 `%APPDATA%\MQTTX-GPUI`。
 - **本地构建安装器**：需 Inno Setup >= 6.5；先
   `cargo build --release -p mqttx-desktop -p mqttx-cli`，再执行
-  `ISCC.exe /DMyAppVersion=<ver> /DBinaryPath=<mqttx.exe 绝对路径> /DCliBinaryPath=<mqttx-cli.exe 绝对路径> /DSetupOutputDir=<输出目录> gpui-app\installer\mqttx.iss`。
+  `ISCC.exe /DMyAppVersion=<ver> /DBinaryPath=<mqttx.exe 绝对路径> /DCliBinaryPath=<mqttx-cli.exe 绝对路径> /DSetupOutputDir=<输出目录> app\installer\mqttx.iss`。
   `/DMyAppVersion` 要传**不带 `v` 前缀**的裸版本号（如 `1.2.6`，不是 tag `v1.2.6`）：
   脚本的 `OutputBaseFilename` 自带 `mqttx-v` 前缀，多一个 `v` 会得到
   `mqttx-vv1.2.6-...setup.exe`，客户端按约定名找不到该资产。
@@ -303,5 +303,5 @@ CLI 归档。
 
 ## 许可
 
-[Apache-2.0](LICENSE)。与 `gpui-app/Cargo.toml` 的 `license` 字段及
+[Apache-2.0](LICENSE)。与 `app/Cargo.toml` 的 `license` 字段及
 应用内「关于」页展示一致。
