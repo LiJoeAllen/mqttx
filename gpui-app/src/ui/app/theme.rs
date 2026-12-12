@@ -126,3 +126,27 @@ pub fn preset_storage_name(label: &str) -> String {
         label.to_string()
     }
 }
+
+/// 材质（Mica）模式：把大面积"面"色降为半透明，让窗口材质透出来。
+/// 只动五项背景面——文字、边框、浮层（popover/dialog/notification）保持
+/// 实色，可读性不受壁纸染色影响。关闭时无需恢复：颜色总由
+/// apply_theme / apply_theme_preset 从 JSON 全量重载，天然回到实色。
+/// alpha 是"设置"而非相乘（gpui Hsla::alpha 语义），重复调用幂等。
+pub fn apply_material_tint(cx: &mut App, on: bool) {
+    if !on {
+        return;
+    }
+    let theme = Theme::global_mut(cx);
+    let light = theme.mode == ThemeMode::Light;
+    // 浅色取更高不透明度：Mica 的壁纸染色偏暗，浅色文字需要更实的底
+    let alpha = if light { 0.85 } else { 0.80 };
+    for slot in [
+        &mut theme.colors.background,
+        &mut theme.colors.sidebar,
+        &mut theme.colors.secondary,
+        &mut theme.colors.title_bar,
+        &mut theme.colors.status_bar,
+    ] {
+        *slot = slot.alpha(alpha);
+    }
+}

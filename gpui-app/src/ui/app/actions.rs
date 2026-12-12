@@ -278,6 +278,10 @@ impl MqttXApp {
         } else {
             apply_theme(settings.theme, cx);
         }
+        // 材质开关即时生效；上面的主题应用刚重载了实色，按设置补半透明表面色
+        let material = settings.translucent_window && crate::platform::supports_mica();
+        crate::platform::set_window_material(window, material);
+        crate::ui::app::theme::apply_material_tint(cx, material);
         // 语言即时生效（含跟随系统）
         let next_lang = match settings.language {
             crate::model::LanguagePref::Zh => crate::ui::i18n::Lang::Zh,

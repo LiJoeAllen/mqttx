@@ -177,6 +177,11 @@ impl MqttXApp {
         } else {
             apply_theme(settings.theme, cx);
         }
+        // 窗口材质（Mica）：Windows 11 22H2+ 按设置启用。上面的主题应用刚把
+        // 表面色重载成实色，这里统一补半透明；backdrop 在首帧前同步生效
+        let material = settings.translucent_window && crate::platform::supports_mica();
+        crate::platform::set_window_material(window, material);
+        theme::apply_material_tint(cx, material);
         // 界面语言：设置显式指定优先，跟随系统时按系统 locale 解析
         i18n::set_lang(match settings.language {
             crate::model::LanguagePref::Zh => Lang::Zh,
@@ -463,6 +468,10 @@ impl MqttXApp {
             }
             let mode = ThemeMode::from(window.appearance());
             Theme::change(mode, Some(window), cx);
+            // 主题重载把表面色恢复成实色，材质模式的半透明需要重应用
+            let material =
+                app.read(cx).settings.translucent_window && crate::platform::supports_mica();
+            theme::apply_material_tint(cx, material);
             // Theme::change 只更新全局令牌，不保证整窗重绘；未损坏区域会
             // 滞留旧主题像素（实测发布栏长期不收敛），强制重画一次
             window.refresh();

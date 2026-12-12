@@ -374,6 +374,7 @@
 "settings.tagline": "A cross-platform MQTT debug client built with GPUI, aiming at MQTTX"
 "settings.theme": "Theme"
 "settings.theme_preset": "Theme preset"
+"settings.translucent_window": "Mica window material (Windows 11)"
 "settings.version_line": "Version {v} (update source: {src})"
 "shortcut.cancel_edit": "Cancel editing / clear filter"
 "shortcut.close_tab": "Close tab"

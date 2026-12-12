@@ -58,3 +58,78 @@ const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 #[cfg(target_os = "windows")]
 const SWP_NOACTIVATE: u32 = 0x0010;
+
+// ─── 窗口材质（Mica） ────────────────────────────────────────────────────────
+
+/// Mica 依赖 DWMWA_SYSTEMBACKDROP_TYPE，Windows 11 22H2（内部版本 22621）
+/// 起可用。与 gpui 平台层保持同一版本边界（gpui-pre-windows 同样按 22621
+/// 短路）：不支持的系统一律保持纯色背景，避免渲染出透出桌面的透明表面。
+pub fn supports_mica() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_build_number() >= 22621
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// 应用 / 撤销 Mica 材质，返回是否生效（平台不支持或句柄不可得为 false）。
+/// 运行时可调用：gpui 平台层的 Opaque 分支会显式清掉 backdrop。
+pub fn set_window_material(window: &gpui_kit::Window, on: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if !supports_mica() {
+            return false;
+        }
+        let appearance = if on {
+            gpui_kit::WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            gpui_kit::WindowBackgroundAppearance::Opaque
+        };
+        window.set_background_appearance(appearance);
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, on);
+        false
+    }
+}
+
+/// Windows 内部版本号（注册表 CurrentBuildNumber），读取失败返回 0。
+#[cfg(target_os = "windows")]
+fn windows_build_number() -> u32 {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, REG_VALUE_TYPE, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::HSTRING;
+
+    let subkey = HSTRING::from("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let value = HSTRING::from("CurrentBuildNumber");
+    let mut buf = [0u16; 16];
+    let mut size = (buf.len() * 2) as u32;
+    let mut ty = REG_VALUE_TYPE::default();
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &subkey,
+            &value,
+            RRF_RT_REG_SZ,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return 0;
+    }
+    let len = (size as usize / 2).min(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}

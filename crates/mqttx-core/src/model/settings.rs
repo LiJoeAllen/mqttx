@@ -97,6 +97,10 @@ pub struct AppSettings {
     /// 是否启用本机 CLI/MCP 桥接（仅监听 127.0.0.1）
     #[serde(default)]
     pub mcp_bridge_enabled: bool,
+    /// 窗口云母材质（Mica）。仅在 Windows 11 22H2（内部版本 22621）及以上的
+    /// 系统生效，其余系统自动回退纯色背景
+    #[serde(default = "default_true")]
+    pub translucent_window: bool,
 }
 
 fn default_max_messages() -> usize {
@@ -117,6 +121,7 @@ impl Default for AppSettings {
             show_millis: true,
             auto_check_update: true,
             mcp_bridge_enabled: false,
+            translucent_window: true,
         }
     }
 }

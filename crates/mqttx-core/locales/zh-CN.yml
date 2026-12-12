@@ -374,6 +374,7 @@
 "settings.tagline": "对标 MQTTX 的 GPUI 跨平台 MQTT 调试客户端"
 "settings.theme": "界面主题"
 "settings.theme_preset": "主题预设"
+"settings.translucent_window": "窗口云母材质（Windows 11）"
 "settings.version_line": "版本 {v}（更新源 {src}）"
 "shortcut.cancel_edit": "退出编辑 / 清空过滤"
 "shortcut.close_tab": "关闭标签页"
