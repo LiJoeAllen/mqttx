@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, SharedString, Window};
 
 use crate::model::{
     ConnectionStatus, Direction, LogEntry, LogLevel, MessageRing, MqttRecord, SubscribeOptions,
-    Subscription, retained_payload,
+    Subscription, render_will_templates, retained_payload,
 };
 use crate::mqtt::EngineEvent;
 
@@ -39,6 +40,18 @@ impl MqttXApp {
                 // 重连成功后再次故障才会再弹。
                 let prev = self.statuses.get(&connection_id).copied();
                 self.statuses.insert(connection_id.clone(), status);
+                // SessionTakenOver = broker 判定 clientId 被其他客户端占用：
+                // 引擎的自动重连会与占用者互相踢，形成拉锯（日志可见每秒级
+                // 的「重连→被踢」循环）。每个占用周期只弹一次确认框，改用
+                // 随机 ID 可永久摆脱；重连成功后复位，允许下一次提示。
+                let takeover = status == ConnectionStatus::Error
+                    && error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("SessionTakenOver"))
+                    && self.takeover_prompted.as_deref() != Some(connection_id.as_str());
+                if takeover {
+                    self.takeover_prompted = Some(connection_id.clone());
+                }
                 match error {
                     Some(e) => {
                         if status == ConnectionStatus::Error && prev != Some(status) {
@@ -57,7 +70,11 @@ impl MqttXApp {
                     }
                 }
                 if status == ConnectionStatus::Connected {
+                    self.takeover_prompted = None;
                     self.on_connected(&connection_id);
+                }
+                if takeover {
+                    self.prompt_takeover_random_id(&connection_id, window, cx);
                 }
                 if let Some(view) = self.views.get(&connection_id) {
                     view.update(cx, |_, cx| cx.notify());
@@ -382,6 +399,68 @@ impl MqttXApp {
     }
 
     // ── 连接 CRUD / 生命周期 ──────────────────────────────────────────────
+
+    /// clientId 被占用（SessionTakenOver）时询问是否改用随机 ID 重连。
+    /// 确认后：生成新 ID → 持久化连接配置 → `engine.connect` 重连
+    /// （connect 内部会关闭旧句柄，连带终止与占用者的重连拉锯）。
+    fn prompt_takeover_random_id(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cfg) = self.connections.iter().find(|c| c.id == connection_id) else {
+            return;
+        };
+        let client_id = cfg.client_id.clone();
+        let conn_id = connection_id.to_string();
+        let app = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            // 构建闭包是 Fn（可多次调用），Entity/String 按次克隆进 on_ok
+            let app = app.clone();
+            let conn_id = conn_id.clone();
+            alert
+                .centered()
+                .title(i18n::t("conn.takeover_title"))
+                .description(SharedString::from(i18n::tf(
+                    "conn.takeover_body",
+                    &[("cid", &client_id)],
+                )))
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text(i18n::t("conn.takeover_accept"))
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    app.update(cx, |app, _cx| {
+                        let Some(mut cfg) =
+                            app.connections.iter().find(|c| c.id == conn_id).cloned()
+                        else {
+                            return true;
+                        };
+                        let new_id =
+                            format!("mqttx-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        cfg.client_id = new_id.clone();
+                        // 替换内存列表并落盘，让新 ID 跨会话生效
+                        if let Some(c) = app.connections.iter_mut().find(|c| c.id == conn_id) {
+                            c.client_id = new_id.clone();
+                        }
+                        app.storage.save_connections(&app.connections);
+                        app.app_log(
+                            LogLevel::Info,
+                            "conn.takeover.randomized",
+                            i18n::tf("conn.takeover_randomized", &[("cid", &new_id)]),
+                        );
+                        let vars = app.variables.clone();
+                        render_will_templates(&mut cfg, &vars);
+                        app.engine.connect(cfg);
+                        app.takeover_prompted = None;
+                        true
+                    });
+                    true
+                })
+        });
+    }
 }
 
 /// 单次 `write_all` 追加一行（含换行）：一次调用 ≈ 一次落盘 syscall，

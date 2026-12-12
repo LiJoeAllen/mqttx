@@ -161,6 +161,9 @@ pub struct MqttXApp {
     pub(crate) pending_preset: Option<crate::bridge::PendingPreset>,
     /// 主窗口句柄：桥接线程用它弹确认框（单窗口应用，new 时锁定）
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
+    /// clientId 占用（SessionTakenOver）提示去重：本占用周期已弹过确认的连接，
+    /// 重连成功后复位
+    takeover_prompted: Option<String>,
 }
 
 impl MqttXApp {
@@ -709,6 +712,7 @@ impl MqttXApp {
             agent_subs: Vec::new(),
             pending_preset: None,
             window_handle: window.window_handle(),
+            takeover_prompted: None,
         }
     }
 
