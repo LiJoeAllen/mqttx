@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::AgentError;
 use crate::model::{
     ConnectionConfig, ConnectionStatus, Direction, MessageRing, MqttRecord, PayloadFormat,
-    ProtocolVersion, PublishParams, Subscription, TransportKind, topic_matches,
+    ProtocolVersion, PublishParams, PublishPreset, Subscription, TransportKind, topic_matches,
 };
 use crate::mqtt::StatusSnapshot;
 
@@ -632,5 +632,148 @@ mod tests {
         assert_eq!(resolve_connection(&connections, "a").unwrap().id, "a");
         assert!(resolve_connection(&connections, "dup").is_err());
         assert!(resolve_connection(&connections, "missing").is_err());
+    }
+}
+
+// ─── 发布预设（桥接/MCP） ─────────────────────────────────────────────────────
+
+/// CLI/MCP 创建预设请求。GUI 侧需过两道门：设置开关（默认关）+ 窗口内用户确认。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreatePresetRequest {
+    pub name: String,
+    pub topic: String,
+    pub payload: String,
+    #[serde(default)]
+    pub qos: Option<u8>,
+    #[serde(default)]
+    pub retain: Option<bool>,
+}
+
+impl CreatePresetRequest {
+    pub fn into_preset(self) -> Result<PublishPreset, AgentError> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Err(AgentError::invalid_params("name must not be empty"));
+        }
+        let topic = self.topic.trim().to_string();
+        if topic.is_empty() {
+            return Err(AgentError::invalid_params("topic must not be empty"));
+        }
+        let qos = self.qos.unwrap_or(0);
+        if qos > 2 {
+            return Err(AgentError::invalid_params("qos must be 0, 1 or 2"));
+        }
+        let params = PublishParams {
+            topic,
+            payload: self.payload,
+            qos,
+            retain: self.retain.unwrap_or(false),
+            ..Default::default()
+        };
+        Ok(PublishPreset::new(name, params))
+    }
+}
+
+/// 预设摘要（桥接/MCP 视角）：负载只回截断预览，避免大文本挤爆协议层。
+/// `payload_format` 是界面语义键（`preset.format.*`），保持稳定标识。
+/// GUI 侧序列化、CLI 侧反序列化，双侧同型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetSummary {
+    pub id: String,
+    pub name: String,
+    pub topic: String,
+    pub qos: u8,
+    pub retain: bool,
+    pub payload_format: String,
+    pub payload_preview: String,
+}
+
+/// 负载预览按字符截断（防多字节截半）。
+const PRESET_PREVIEW_CHARS: usize = 120;
+
+impl PresetSummary {
+    pub fn from_preset(preset: &PublishPreset) -> Self {
+        Self {
+            id: preset.id.clone(),
+            name: preset.name.clone(),
+            topic: preset.params.topic.clone(),
+            qos: preset.params.qos,
+            retain: preset.params.retain,
+            payload_format: preset.params.payload_format.label().to_string(),
+            payload_preview: preset
+                .params
+                .payload
+                .chars()
+                .take(PRESET_PREVIEW_CHARS)
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn into_preset_validates_and_normalizes() {
+        let request = CreatePresetRequest {
+            name: "  sensor  ".into(),
+            topic: " a/b ".into(),
+            payload: "1".into(),
+            qos: Some(2),
+            retain: Some(true),
+        };
+        let preset = request.into_preset().unwrap();
+        assert_eq!(preset.name, "sensor");
+        assert_eq!(preset.params.topic, "a/b");
+        assert_eq!(preset.params.qos, 2);
+        assert!(preset.params.retain);
+        assert!(preset.params.payload_format == PayloadFormat::default());
+    }
+
+    #[test]
+    fn into_preset_rejects_empty_and_bad_qos() {
+        let request = CreatePresetRequest {
+            name: "  ".into(),
+            topic: "a".into(),
+            payload: String::new(),
+            qos: None,
+            retain: None,
+        };
+        assert!(request.into_preset().is_err());
+        let request = CreatePresetRequest {
+            name: "n".into(),
+            topic: String::new(),
+            payload: String::new(),
+            qos: None,
+            retain: None,
+        };
+        assert!(request.into_preset().is_err());
+        let request = CreatePresetRequest {
+            name: "n".into(),
+            topic: "t".into(),
+            payload: String::new(),
+            qos: Some(3),
+            retain: None,
+        };
+        assert!(request.into_preset().is_err());
+    }
+
+    #[test]
+    fn summary_truncates_payload_by_chars() {
+        let preset = PublishPreset::new(
+            "n",
+            PublishParams {
+                topic: "t".into(),
+                payload: "字".repeat(PRESET_PREVIEW_CHARS + 10),
+                ..Default::default()
+            },
+        );
+        let summary = PresetSummary::from_preset(&preset);
+        assert_eq!(
+            summary.payload_preview.chars().count(),
+            PRESET_PREVIEW_CHARS
+        );
+        assert_eq!(summary.payload_format, PayloadFormat::default().label());
     }
 }

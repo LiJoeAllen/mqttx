@@ -78,6 +78,8 @@ struct SettingsDialog {
     show_millis: bool,
     auto_check_update: bool,
     mcp_bridge_enabled: bool,
+    /// 允许 CLI/MCP 创建发布预设（每笔仍需窗口内确认）
+    allow_cli_preset_management: bool,
     /// 窗口云母材质开关（仅 Windows 11 22H2+ 生效）
     translucent_window: bool,
     data_dir: PathBuf,
@@ -128,6 +130,7 @@ impl SettingsDialog {
             show_millis: initial.show_millis,
             auto_check_update: initial.auto_check_update,
             mcp_bridge_enabled: initial.mcp_bridge_enabled,
+            allow_cli_preset_management: initial.allow_cli_preset_management,
             translucent_window: initial.translucent_window,
             data_dir,
             log_dir,
@@ -447,6 +450,7 @@ impl SettingsDialog {
             show_millis: self.show_millis,
             auto_check_update: self.auto_check_update,
             mcp_bridge_enabled: self.mcp_bridge_enabled,
+            allow_cli_preset_management: self.allow_cli_preset_management,
             translucent_window: self.translucent_window,
         })
     }
@@ -518,6 +522,35 @@ impl Render for SettingsDialog {
                             .accessibility_label(i18n::t("settings.show_millis"))
                             .on_change(cx.listener(|this, v, _, cx| {
                                 this.show_millis = *v;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(div().text_sm().child(i18n::t("settings.allow_cli_presets")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(i18n::t("settings.allow_cli_presets_desc")),
+                            ),
+                    )
+                    .child(
+                        Switch::new("allow-cli-presets")
+                            .checked(self.allow_cli_preset_management)
+                            .flex_none()
+                            .accessibility_label(i18n::t("settings.allow_cli_presets"))
+                            .on_change(cx.listener(|this, v, _, cx| {
+                                this.allow_cli_preset_management = *v;
                                 cx.notify();
                             })),
                     ),

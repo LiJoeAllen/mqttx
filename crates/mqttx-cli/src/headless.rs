@@ -81,6 +81,16 @@ impl HeadlessSession {
         self.connections().iter().map(connection_summary).collect()
     }
 
+    /// 无 GUI 模式下的预设只读视图：直接来自磁盘存储。
+    /// 创建预设必须经 GUI 窗口确认，Headless 不提供。
+    pub fn presets_json(&self) -> Vec<mqttx_core::agent::PresetSummary> {
+        self.storage
+            .load_presets()
+            .iter()
+            .map(mqttx_core::agent::PresetSummary::from_preset)
+            .collect()
+    }
+
     pub fn status(&self, id: &str) -> AgentStatus {
         status_summary(id, self.engine.status(id).as_ref())
     }

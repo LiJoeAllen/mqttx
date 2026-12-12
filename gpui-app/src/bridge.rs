@@ -4,15 +4,16 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{AsyncApp, Context, WeakEntity};
+use gpui_kit::{AppContext as _, AsyncApp, Context, WeakEntity};
 use mqttx_core::agent::{
-    AgentError, AgentStatus, AgentSubscription, BridgeHandler, BridgeServer, MessagePage,
-    PublishRequest, ReadMessagesRequest, SubscribeRequest, WaitMessagesRequest, connection_summary,
-    read_messages_from_ring, resolve_connection, status_name, subscription_summary,
+    AgentError, AgentStatus, AgentSubscription, BridgeHandler, BridgeServer, CreatePresetRequest,
+    MessagePage, PresetSummary, PublishRequest, ReadMessagesRequest, SubscribeRequest,
+    WaitMessagesRequest, connection_summary, read_messages_from_ring, resolve_connection,
+    status_name, subscription_summary,
 };
 use mqttx_core::model::{
-    ConnectionStatus, PublishParams, SubscribeOptions, Subscription, render_template,
-    render_will_templates,
+    ConnectionStatus, PublishParams, PublishPreset, SubscribeOptions, Subscription,
+    render_template, render_will_templates,
 };
 use mqttx_core::mqtt::MqttEngine;
 use serde_json::{Value, json};
@@ -20,6 +21,26 @@ use serde_json::{Value, json};
 use crate::ui::app::MqttXApp;
 
 type Reply<T> = mpsc::SyncSender<Result<T, AgentError>>;
+
+/// 等待窗口确认的桥接建预设请求：preset 备妥，reply 由确认对话框两端
+/// 触发（保存 → 放行 RPC，取消 → 回绝）。字段 pub(crate)：确认对话框
+/// （`ui/dialogs/bridge_preset_dialog`）负责消费。
+pub(crate) struct PendingPreset {
+    pub(crate) preset: PublishPreset,
+    pub(crate) reply: mpsc::SyncSender<Result<Value, AgentError>>,
+}
+
+impl PendingPreset {
+    /// 成功路径回给 MCP 的载荷（PresetSummary 形状）。
+    pub(crate) fn summary_json(&self) -> Value {
+        serde_json::to_value(PresetSummary::from_preset(&self.preset)).unwrap_or(Value::Null)
+    }
+
+    /// 用户在窗口内回绝时的协议错误。
+    pub(crate) fn deny_error() -> AgentError {
+        AgentError::unauthorized("preset creation was denied in the MQTTX window")
+    }
+}
 
 pub struct BridgeRuntime {
     _server: BridgeServer,
@@ -267,6 +288,33 @@ impl BridgeHandler for Handler {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
+            "presets.list" => self.quick(BridgeCommand::ListPresets),
+            "presets.create" => {
+                // 超时先取（params 随后整体 move 进反序列化）
+                let timeout = Duration::from_secs(
+                    params
+                        .get("timeout_seconds")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(120)
+                        .clamp(5, 300),
+                );
+                let request: CreatePresetRequest = serde_json::from_value(params).map_err(|e| {
+                    AgentError::invalid_params(format!("invalid preset params: {e}"))
+                })?;
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.commands
+                    .send_blocking(BridgeCommand::CreatePreset { request, reply: tx })
+                    .map_err(|_| AgentError::internal("MQTTX bridge dispatcher is not running"))?;
+                match rx.recv_timeout(timeout) {
+                    Ok(result) => result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => Err(AgentError::timeout(
+                        "preset confirmation was not answered in time; MQTTX may still show the dialog",
+                    )),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(AgentError::internal("MQTTX bridge dispatcher stopped"))
+                    }
+                }
+            }
             other => Err(AgentError::not_found(format!(
                 "unknown bridge method {other}"
             ))),
@@ -391,6 +439,11 @@ enum BridgeCommand {
     },
     ListSubscriptions {
         connection_id: Option<String>,
+        reply: Reply<Value>,
+    },
+    ListPresets(Reply<Value>),
+    CreatePreset {
+        request: CreatePresetRequest,
         reply: Reply<Value>,
     },
 }
@@ -642,6 +695,68 @@ impl BridgeCommand {
                     Ok(json!({ "subscriptions": out }))
                 }),
             ),
+            BridgeCommand::ListPresets(reply) => send(
+                reply,
+                update(weak, cx, |app, _cx| {
+                    Ok(json!({
+                        "presets": app
+                            .presets
+                            .iter()
+                            .map(PresetSummary::from_preset)
+                            .collect::<Vec<_>>()
+                    }))
+                }),
+            ),
+            BridgeCommand::CreatePreset { request, reply } => {
+                // 两道门：先在 app 上下文校验设置开关与暂存位（失败直送错误），
+                // 通过后暂存 pending 并用主窗口句柄弹确认框——reply 随 pending
+                // 暂存，由对话框两端触发，这里不 send。
+                let weak = weak.clone();
+                let mut reply_slot = Some(reply);
+                let outcome = weak.update(cx, move |app, cx| {
+                    let staged: Result<gpui_kit::AnyWindowHandle, AgentError> = (|| {
+                        if !app.settings.allow_cli_preset_management {
+                            return Err(AgentError::unauthorized(
+                                "preset management from CLI/MCP is disabled in MQTTX settings",
+                            ));
+                        }
+                        if app.pending_preset.is_some() {
+                            return Err(AgentError::internal(
+                                "another preset confirmation is already pending in the MQTTX window",
+                            ));
+                        }
+                        let preset = request.into_preset()?;
+                        let Some(reply) = reply_slot.take() else {
+                            return Err(AgentError::internal(
+                                "bridge preset reply already consumed",
+                            ));
+                        };
+                        app.pending_preset = Some(PendingPreset { preset, reply });
+                        cx.notify();
+                        Ok(app.window_handle)
+                    })();
+                    (staged, reply_slot)
+                });
+                let (staged, mut reply_slot) = match outcome {
+                    Ok(pair) => pair,
+                    // app 已不可用：链路本身在消亡，交给 handler 线程的超时兜底
+                    Err(_) => return,
+                };
+                match staged {
+                    Ok(handle) => {
+                        let _ = cx.update_window(handle, |_view, window, cx| {
+                            crate::ui::dialogs::bridge_preset_dialog::open_confirm(
+                                &weak, window, cx,
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(reply) = reply_slot.take() {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
+                }
+            }
         }
     }
 }

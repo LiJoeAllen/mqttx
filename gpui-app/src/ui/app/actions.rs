@@ -257,6 +257,13 @@ impl MqttXApp {
         self.storage.save_presets(&self.presets);
     }
 
+    /// CLI/MCP 桥接在窗口内确认后新增预设（GUI 内其余路径走对话框的工作副本，
+    /// 经 `save_presets` 整表回写）。
+    pub fn add_publish_preset(&mut self, preset: PublishPreset) {
+        self.presets.push(preset);
+        self.storage.save_presets(&self.presets);
+    }
+
     pub fn save_aliyun(&mut self, presets: Vec<AliyunPreset>) {
         self.aliyun_presets = presets;
         self.storage.save_aliyun(&self.aliyun_presets);

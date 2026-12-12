@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use mqttx_core::agent::{
     AgentConnection, AgentError, AgentMessage, AgentStatus, AgentSubscription, AppInfo,
-    BridgeClient, MessagePage, PublishRequest, ReadMessagesRequest, SubscribeRequest,
-    WaitMessagesRequest, connection_summary,
+    BridgeClient, CreatePresetRequest, MessagePage, PresetSummary, PublishRequest,
+    ReadMessagesRequest, SubscribeRequest, WaitMessagesRequest, connection_summary,
 };
 use mqttx_core::model::ConnectionConfig;
 use mqttx_core::store::Storage;
@@ -327,6 +327,31 @@ impl Backend {
         }
     }
 
+    fn presets_list(&self) -> std::result::Result<Vec<PresetSummary>, AgentError> {
+        match self {
+            Self::Bridge { .. } => {
+                let page: PresetsPage =
+                    self.with_bridge("presets.list", json!({}), Duration::from_secs(5))?;
+                Ok(page.presets)
+            }
+            // 无 GUI 也能只读预设（直接来自磁盘）；创建必须经 GUI 确认，不支持
+            Self::Headless(session) => Ok(session.presets_json()),
+        }
+    }
+
+    fn preset_create(
+        &self,
+        params: Value,
+        timeout: Duration,
+    ) -> std::result::Result<PresetSummary, AgentError> {
+        match self {
+            Self::Bridge { .. } => self.with_bridge("presets.create", params, timeout),
+            Self::Headless(_) => Err(AgentError::internal(
+                "creating presets requires the MQTTX GUI bridge; the user confirms in the window",
+            )),
+        }
+    }
+
     fn app_info(&self) -> std::result::Result<AppInfo, AgentError> {
         match self {
             Self::Bridge { .. } => self.with_bridge("app.info", json!({}), Duration::from_secs(5)),
@@ -365,6 +390,11 @@ fn ensure_connected(session: &HeadlessSession, id: &str) -> std::result::Result<
 #[derive(serde::Deserialize)]
 struct ConnectionsPage {
     connections: Vec<AgentConnection>,
+}
+
+#[derive(serde::Deserialize)]
+struct PresetsPage {
+    presets: Vec<PresetSummary>,
 }
 
 #[derive(serde::Deserialize)]
@@ -701,6 +731,40 @@ fn dispatch_tool(
                 "last_seq": page.last_seq
             }))
         }
+        "preset_list" => Ok(json!({ "presets": backend.presets_list()? })),
+        "preset_create" => {
+            #[derive(serde::Deserialize)]
+            struct Args {
+                name: String,
+                topic: String,
+                payload: String,
+                #[serde(default)]
+                qos: Option<u8>,
+                #[serde(default)]
+                retain: Option<bool>,
+                #[serde(default)]
+                timeout_seconds: Option<u64>,
+            }
+            let args: Args = parse_args(args)?;
+            // 用户确认耗时不可控：默认 120s，上限 300s
+            let timeout = Duration::from_secs(args.timeout_seconds.unwrap_or(120).clamp(5, 300));
+            let request = CreatePresetRequest {
+                name: args.name,
+                topic: args.topic,
+                payload: args.payload,
+                qos: args.qos,
+                retain: args.retain,
+            };
+            let params = json!({
+                "name": request.name,
+                "topic": request.topic,
+                "payload": request.payload,
+                "qos": request.qos,
+                "retain": request.retain,
+            });
+            let preset = backend.preset_create(params, timeout)?;
+            Ok(json!({ "created": true, "preset": preset }))
+        }
         "get_app_info" => Ok(json!(backend.app_info()?)),
         other => Err(AgentError::invalid_params(format!(
             "unknown tool {other:?}; call tools/list"
@@ -843,6 +907,28 @@ fn tool_definitions() -> Vec<Value> {
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 120 }
                 },
                 "required": ["connection_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "preset_list",
+            "List saved publish presets (payload truncated to a preview). Read-only.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "preset_create",
+            "Create a publish preset. Requires the MQTTX GUI app: preset management must be enabled in its settings, and the user must confirm in the window. Blocks until the user answers or the timeout elapses.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Unique display name of the preset" },
+                    "topic": { "type": "string" },
+                    "payload": { "type": "string" },
+                    "qos": { "type": "integer", "minimum": 0, "maximum": 2 },
+                    "retain": { "type": "boolean" },
+                    "timeout_seconds": { "type": "integer", "minimum": 5, "maximum": 300 }
+                },
+                "required": ["name", "topic", "payload"],
                 "additionalProperties": false
             }),
         ),

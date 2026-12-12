@@ -157,6 +157,10 @@ pub struct MqttXApp {
     pub(crate) bridge: Option<crate::bridge::BridgeRuntime>,
     /// CLI/MCP 会话内订阅：不落盘，重连时随 on_connected 恢复
     pub(crate) agent_subs: Vec<Subscription>,
+    /// 等待窗口确认的桥接建预设请求（presets.create 暂存区，同一时刻至多一笔）
+    pub(crate) pending_preset: Option<crate::bridge::PendingPreset>,
+    /// 主窗口句柄：桥接线程用它弹确认框（单窗口应用，new 时锁定）
+    pub(crate) window_handle: gpui_kit::AnyWindowHandle,
 }
 
 impl MqttXApp {
@@ -671,6 +675,8 @@ impl MqttXApp {
             _bounds_pump: bounds_pump,
             bridge: None,
             agent_subs: Vec::new(),
+            pending_preset: None,
+            window_handle: window.window_handle(),
         }
     }
 
