@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::Subscription;
 
-/// 每连接最多记录多少个具体主题；超出后淘汰最久未出现的。
-pub const MAX_OBSERVED_TOPICS: usize = 500;
+/// 每连接最多记录多少个具体主题；超出后按 LRU 淘汰明细。
+/// 注意：被淘汰明细的**计数不丢**——`SubAgg` 是每订阅的权威聚合，
+/// 树上的节点计数以它为准，明细列表只负责展示。
+pub const MAX_OBSERVED_TOPICS: usize = 5000;
 
 /// 单个具体主题的流量统计。
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +30,16 @@ pub struct ObservedTopic {
     last_touch: u64,
 }
 
+/// 每订阅的权威流量聚合：计数/主题数/最近时间不随明细 LRU 淘汰失真。
+/// 洪峰下明细可能被淘汰，但订阅节点的计数永远精确。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubAgg {
+    pub count: u64,
+    /// 见过的不同主题数（含已被 LRU 淘汰的明细）。
+    pub topics: u32,
+    pub last_seen_ms: i64,
+}
+
 /// 每连接实际主题统计。
 #[derive(Debug, Clone, Default)]
 pub struct TopicStats {
@@ -37,12 +49,14 @@ pub struct TopicStats {
 
 impl TopicStats {
     /// 记录一条收到的消息。通配符不是具体主题，直接忽略。
-    pub fn record(&mut self, topic: &str, ts_ms: i64) {
+    /// 返回该主题是否为首次出现（调用方据此维护每订阅的 topics 计数）。
+    pub fn record(&mut self, topic: &str, ts_ms: i64) -> bool {
         if topic.is_empty() || topic.contains('+') || topic.contains('#') {
-            return;
+            return false;
         }
+        let is_new = !self.topics.contains_key(topic);
         self.tick += 1;
-        if !self.topics.contains_key(topic)
+        if is_new
             && self.topics.len() >= MAX_OBSERVED_TOPICS
             && let Some(oldest) = self
                 .topics
@@ -75,6 +89,7 @@ impl TopicStats {
             entry.bucket_count = 0;
         }
         entry.bucket_count += 1;
+        is_new
     }
 
     pub fn get(&self, topic: &str) -> Option<&ObservedTopic> {
@@ -132,8 +147,40 @@ impl TopicTreeNode {
     }
 }
 
-/// 构建某连接的订阅树。`subs` 是该连接的订阅；`stats` 是该连接的实际主题统计。
-pub fn build_topic_tree(subs: &[Subscription], stats: Option<&TopicStats>) -> Vec<TopicTreeNode> {
+/// 收到消息时把流量归给最能解释它的订阅（启用优先 → 精确 → 层数多 → 字面层多）。
+/// 无匹配订阅返回 false。`per_sub` 由调用方按 (连接, 订阅主题) 维护，
+/// 是订阅节点计数的**权威来源**——主题明细有 LRU 上限，淘汰不会让计数失真。
+pub fn bump_per_sub(
+    subs: &[Subscription],
+    connection_id: &str,
+    per_sub: &mut HashMap<String, SubAgg>,
+    topic: &str,
+    ts_ms: i64,
+    is_new: bool,
+) -> bool {
+    let Some(sub) = subs
+        .iter()
+        .filter(|s| s.connection_id == connection_id && s.enabled && topic_matches(&s.topic, topic))
+        .max_by(|a, b| specificity(a, topic).cmp(&specificity(b, topic)))
+    else {
+        return false;
+    };
+    let agg = per_sub.entry(sub.topic.clone()).or_default();
+    agg.count += 1;
+    if is_new {
+        agg.topics += 1;
+    }
+    agg.last_seen_ms = agg.last_seen_ms.max(ts_ms);
+    true
+}
+
+/// 构建某连接的订阅树。`subs` 是该连接的订阅；`stats` 是该连接的实际主题统计；
+/// `per_sub` 是每订阅的权威聚合（见 [`bump_per_sub`]），缺失时退回明细聚合。
+pub fn build_topic_tree(
+    subs: &[Subscription],
+    stats: Option<&TopicStats>,
+    per_sub: Option<&HashMap<String, SubAgg>>,
+) -> Vec<TopicTreeNode> {
     let mut root = Builder::default();
     for sub in subs {
         if sub.topic.is_empty() {
@@ -153,6 +200,18 @@ pub fn build_topic_tree(subs: &[Subscription], stats: Option<&TopicStats>) -> Ve
                 entry.self_topic = Some(observed.clone());
             } else {
                 entry.children.push(observed.clone());
+            }
+        }
+    }
+    if let Some(per) = per_sub {
+        for sub in subs {
+            if let Some(agg) = per.get(&sub.topic) {
+                let entry = attached.entry(sub.topic.clone()).or_default();
+                entry.auth_count = Some(entry.auth_count.unwrap_or(0).max(agg.count));
+                entry.auth_last_seen = Some(match entry.auth_last_seen {
+                    Some(t) => t.max(agg.last_seen_ms),
+                    None => agg.last_seen_ms,
+                });
             }
         }
     }
@@ -244,6 +303,13 @@ impl Builder {
                 last_seen = Some(last_seen.map_or(t, |cur| cur.max(t)));
             }
         }
+        // 权威聚合优先：明细被 LRU 淘汰后，节点计数与最近时间仍保持精确
+        if let Some(c) = attach.auth_count {
+            count = count.max(c);
+        }
+        if let Some(t) = attach.auth_last_seen {
+            last_seen = Some(last_seen.map_or(t, |cur| cur.max(t)));
+        }
 
         TopicTreeNode {
             segment: self.segment,
@@ -263,6 +329,9 @@ impl Builder {
 struct Attach {
     self_topic: Option<ObservedTopic>,
     children: Vec<ObservedTopic>,
+    /// 每订阅权威聚合（per_sub 注入）：计数不随明细 LRU 淘汰失真。
+    auth_count: Option<u64>,
+    auth_last_seen: Option<i64>,
 }
 
 fn sort_nodes(nodes: &mut [TopicTreeNode]) {
@@ -307,7 +376,7 @@ mod tests {
         stats.record("factory/a/status", 1_100);
         stats.record("factory/b/status", 1_200);
 
-        let roots = build_topic_tree(&subs, Some(&stats));
+        let roots = build_topic_tree(&subs, Some(&stats), None);
         assert_eq!(roots.len(), 1);
         let factory = &roots[0];
         assert_eq!(factory.segment, "factory");
@@ -330,7 +399,7 @@ mod tests {
         stats.record("a/b", 1_000);
         stats.record("a/b/c", 1_000);
 
-        let roots = build_topic_tree(&subs, Some(&stats));
+        let roots = build_topic_tree(&subs, Some(&stats), None);
         let a = &roots[0];
         let hash = a
             .children
@@ -357,7 +426,7 @@ mod tests {
         let subs = vec![sub("a/+")];
         let mut stats = TopicStats::default();
         stats.record("b/c", 1_000);
-        let roots = build_topic_tree(&subs, Some(&stats));
+        let roots = build_topic_tree(&subs, Some(&stats), None);
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].count, 0);
         assert!(roots[0].children[0].observed_children.is_empty());
@@ -370,7 +439,7 @@ mod tests {
         let subs = vec![disabled];
         let mut stats = TopicStats::default();
         stats.record("a/b", 1_000);
-        let roots = build_topic_tree(&subs, Some(&stats));
+        let roots = build_topic_tree(&subs, Some(&stats), None);
         assert_eq!(roots[0].count, 0);
     }
 
@@ -398,7 +467,7 @@ mod tests {
     #[test]
     fn wildcard_segments_sort_after_literals() {
         let subs = vec![sub("a/+/c"), sub("a/b/c"), sub("a/#")];
-        let roots = build_topic_tree(&subs, None);
+        let roots = build_topic_tree(&subs, None, None);
         let names: Vec<&str> = roots[0]
             .children
             .iter()
@@ -413,7 +482,7 @@ mod tests {
     #[test]
     fn leading_slash_topics_keep_root_segment_in_paths() {
         let subs = vec![sub("/charging/c2s/"), sub("/charging/s2c/")];
-        let roots = build_topic_tree(&subs, None);
+        let roots = build_topic_tree(&subs, None, None);
         let root = roots
             .iter()
             .find(|n| n.segment.is_empty())
@@ -434,7 +503,7 @@ mod tests {
     #[test]
     fn trailing_slash_subscription_path_equals_topic() {
         let subs = vec![sub("/charging/c2s/")];
-        let roots = build_topic_tree(&subs, None);
+        let roots = build_topic_tree(&subs, None, None);
         let mut node = &roots[0];
         while let Some(child) = node.children.first() {
             node = child;
@@ -449,7 +518,7 @@ mod tests {
     #[test]
     fn empty_segments_display_as_slash() {
         let subs = vec![sub("/charging/c2s/")];
-        let roots = build_topic_tree(&subs, None);
+        let roots = build_topic_tree(&subs, None, None);
         let root = &roots[0];
         assert!(root.segment.is_empty());
         assert_eq!(root.display_segment(), "/");
@@ -461,7 +530,7 @@ mod tests {
         assert_eq!(node.display_segment(), "/");
         assert_eq!(node.path, "/charging/c2s/");
 
-        let normal = build_topic_tree(&[sub("/charging/c2s")], None);
+        let normal = build_topic_tree(&[sub("/charging/c2s")], None, None);
         assert_eq!(normal[0].display_segment(), "/");
         assert_eq!(normal[0].children[0].display_segment(), "charging");
     }
@@ -473,11 +542,80 @@ mod tests {
         let subs = vec![sub("/#")];
         let mut stats = TopicStats::default();
         stats.record("/locker/c2s/heartbeat", 1_000);
-        let roots = build_topic_tree(&subs, Some(&stats));
+        let roots = build_topic_tree(&subs, Some(&stats), None);
         let root = roots.iter().find(|n| n.segment.is_empty()).unwrap();
         let hash = root.children.iter().find(|n| n.segment == "#").unwrap();
         assert_eq!(hash.path, "/#");
         assert_eq!(hash.observed_children.len(), 1);
         assert_eq!(hash.count, 1);
+    }
+}
+
+#[cfg(test)]
+mod takeover_flood_tests {
+    use super::*;
+
+    fn sub(topic: &str) -> Subscription {
+        Subscription::new("c1", topic, 0)
+    }
+
+    /// 用户实测场景复现：订阅 /#，洪峰推送数百个带前导斜杠的具体主题。
+    /// 权威聚合保证：明细被 LRU 淘汰后计数仍精确（修复前 count=500 < 600）。
+    #[test]
+    fn hash_subscription_with_leading_slash_flood() {
+        let subs = vec![sub("/#")];
+        let mut stats = TopicStats::default();
+        let mut per_sub = HashMap::new();
+        // 5100 个不同主题（超过 MAX_OBSERVED_TOPICS=5000），模拟洪峰触发 LRU
+        for i in 0..5100 {
+            let topic = format!("/locker/s2c/sync/face/f_x{i}");
+            let ts = 1_000 + i as i64;
+            let is_new = stats.record(&topic, ts);
+            assert!(bump_per_sub(&subs, "c1", &mut per_sub, &topic, ts, is_new));
+        }
+        let roots = build_topic_tree(&subs, Some(&stats), Some(&per_sub));
+        let root = roots.iter().find(|n| n.segment.is_empty()).expect("根节点");
+        let hash = root
+            .children
+            .iter()
+            .find(|n| n.segment == "#")
+            .expect("# 节点");
+        assert_eq!(hash.path, "/#");
+        assert_eq!(hash.observed_children.len(), 5_000, "明细 LRU 上限 5000");
+        assert_eq!(hash.count, 5_100, "权威聚合：计数不随明细淘汰失真");
+        assert_eq!(hash.count, root.count);
+        assert_eq!(per_sub["/#"].topics, 5_100, "不同主题数含已淘汰明细");
+        assert!(hash.observed_children[0].count >= hash.observed_children[1].count);
+    }
+
+    /// /# 与 /locker/# 重叠订阅：主题应归给更具体的 /locker/#，
+    /// /# 只保留其他顶层流量；两边的权威聚合互不串账。
+    #[test]
+    fn overlapping_hash_subscription_specificity() {
+        let subs = vec![sub("/#"), sub("/locker/#")];
+        let mut stats = TopicStats::default();
+        let mut per_sub = HashMap::new();
+        for (topic, ts) in [("/locker/s2c/x", 1_000), ("/other/y", 1_100)] {
+            let is_new = stats.record(topic, ts);
+            assert!(bump_per_sub(&subs, "c1", &mut per_sub, topic, ts, is_new));
+        }
+        let roots = build_topic_tree(&subs, Some(&stats), Some(&per_sub));
+        let root = roots.iter().find(|n| n.segment.is_empty()).unwrap();
+        let hash = root.children.iter().find(|n| n.segment == "#").unwrap();
+        let locker = root
+            .children
+            .iter()
+            .find(|n| n.segment == "locker")
+            .unwrap();
+        assert_eq!(hash.observed_children.len(), 1, "/other/y 归 /#");
+        assert!(hash.observed_children[0].topic == "/other/y");
+        let locker_hash = locker.children.iter().find(|n| n.segment == "#").unwrap();
+        assert_eq!(
+            locker_hash.observed_children.len(),
+            1,
+            "/locker/s2c/x 归 /locker/#"
+        );
+        assert_eq!(per_sub["/#"].count, 1);
+        assert_eq!(per_sub["/locker/#"].count, 1);
     }
 }

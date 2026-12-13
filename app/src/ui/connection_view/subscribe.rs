@@ -529,8 +529,11 @@ impl ConnectionView {
                     .filter(|s| s.connection_id == conn)
                     .cloned()
                     .collect();
-                let tree =
-                    crate::model::build_topic_tree(&subs, app.topic_stats.get(conn.as_str()));
+                let tree = crate::model::build_topic_tree(
+                    &subs,
+                    app.topic_stats.get(conn.as_str()),
+                    app.sub_traffic.get(conn.as_str()),
+                );
                 (subs, tree)
             })
             .unwrap_or_default();
@@ -623,8 +626,8 @@ impl ConnectionView {
         for child in &node.children {
             self.push_tree_rows(child, depth + 1, now_ms, out, cx);
         }
-        // 单个订阅下的实际主题最多渲染 50 行，其余用计数提示，避免面板被流量打爆
-        const MAX_OBSERVED_ROWS: usize = 50;
+        // 单个订阅下的实际主题最多渲染 150 行，其余用计数提示，避免面板被流量打爆
+        const MAX_OBSERVED_ROWS: usize = 150;
         for observed in node.observed_children.iter().take(MAX_OBSERVED_ROWS) {
             out.push(self.render_observed_row(node, observed, depth + 1, now_ms, cx));
         }

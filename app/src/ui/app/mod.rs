@@ -26,7 +26,7 @@ use gpui_kit::{
 use crate::aliyun::AliyunPreset;
 use crate::model::{
     AppSettings, ConnectionConfig, ConnectionStatus, GlobalVariable, LogEntry, MessageRing,
-    PublishPreset, Subscription, ThemeModePref, TopicStats,
+    PublishPreset, SubAgg, Subscription, ThemeModePref, TopicStats,
 };
 use crate::mqtt::MqttEngine;
 use crate::store::{Storage, UiState, WindowFrame};
@@ -115,6 +115,9 @@ pub struct MqttXApp {
     pub msg_stats: HashMap<Arc<str>, crate::model::MsgStats>,
     /// 每连接实际收到的主题统计（订阅树「流量感知」的数据源）
     pub topic_stats: HashMap<Arc<str>, TopicStats>,
+    /// 每订阅权威流量聚合（keyed by 连接 id）：订阅树节点计数以此为准，
+    /// 不随主题明细的 LRU 淘汰失真
+    pub sub_traffic: HashMap<Arc<str>, HashMap<String, SubAgg>>,
     /// Arc 共享：日志面板每帧最多克隆 3000 条，深拷贝会让渲染线程每秒
     /// 产生数十万次 String 堆分配；改 Arc 后仅增加引用计数
     pub logs: VecDeque<Arc<LogEntry>>,
@@ -686,6 +689,7 @@ impl MqttXApp {
             messages: HashMap::new(),
             msg_stats: HashMap::new(),
             topic_stats: HashMap::new(),
+            sub_traffic: HashMap::new(),
             logs: VecDeque::with_capacity(MAX_LOGS),
             seq: 0,
             // 标签恢复统一走下方 defer 的 open_tab（负责创建视图实体），
