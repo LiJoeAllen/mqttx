@@ -7,13 +7,18 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, notification::Notification, v_flex};
-use gpui_kit::{Context, IntoElement, SharedString, Window, div, px};
+use gpui_kit::{Context, IntoElement, SharedString, Window, component::tooltip::Tooltip, div, px};
 
-use crate::model::{ObservedTopic, SubscribeOptions, Subscription, TopicTreeNode};
+use crate::model::{SubscribeOptions, Subscription, TopicTreeNode, most_specific_subscription};
 use crate::ui::widgets::{field, named_select};
 
 use super::*;
 use crate::ui::i18n;
+
+/// 订阅树每个节点最多展开的下级行数，其余用计数提示。
+const MAX_CHILD_ROWS: usize = 200;
+/// 订阅树的总行数上限，防止洪峰把面板撑爆。
+const MAX_TREE_ROWS: usize = 2000;
 
 impl ConnectionView {
     /// 订阅面板收起后的窄 rail：抽屉把手。
@@ -521,7 +526,7 @@ impl ConnectionView {
 
     pub(super) fn render_subscriptions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let conn = self.conn_id.clone();
-        let (subs, tree) = self
+        let (subs, tree, root_folded) = self
             .with_app(cx, |app| {
                 let subs: Vec<Subscription> = app
                     .subscriptions
@@ -529,18 +534,23 @@ impl ConnectionView {
                     .filter(|s| s.connection_id == conn)
                     .cloned()
                     .collect();
+                let stats = app.topic_stats.get(conn.as_str());
+                let collapsed = &self.sub_tree_collapsed;
+                // 收起的节点不构建下级：每帧开销与可见行数成正比
                 let tree = crate::model::build_topic_tree(
                     &subs,
-                    app.topic_stats.get(conn.as_str()),
+                    stats,
                     app.sub_traffic.get(conn.as_str()),
+                    |path| collapsed.contains(path),
                 );
-                (subs, tree)
+                let root_folded = stats.and_then(|s| s.root_folded().cloned());
+                (subs, tree, root_folded)
             })
             .unwrap_or_default();
         let now_ms = chrono::Local::now().timestamp_millis();
 
         let mut list = v_flex().gap_0p5().py_1();
-        if subs.is_empty() {
+        if tree.is_empty() && root_folded.is_none() {
             list = list.child(
                 v_flex()
                     .p_3()
@@ -561,7 +571,27 @@ impl ConnectionView {
         } else {
             let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
             for node in &tree {
-                self.push_tree_rows(node, 0, now_ms, &mut rows, cx);
+                self.push_tree_rows(node, &subs, 0, now_ms, &mut rows, cx);
+            }
+            if rows.len() >= MAX_TREE_ROWS {
+                rows.push(self.render_note_row(
+                    0,
+                    &i18n::tf("sub.tree_truncated", &[("n", &MAX_TREE_ROWS)]),
+                    cx,
+                ));
+            }
+            if let Some(folded) = &root_folded {
+                rows.push(self.render_note_row(
+                    0,
+                    &i18n::tf(
+                        "sub.tree_folded",
+                        &[
+                            ("topics", &folded.topics),
+                            ("count", &Self::fmt_count(folded.count)),
+                        ],
+                    ),
+                    cx,
+                ));
             }
             list = list.children(rows);
         }
@@ -603,48 +633,75 @@ impl ConnectionView {
             .child(div().flex_1().overflow_y_scrollbar().px_2().child(list))
     }
 
-    /// 深度优先展开订阅树：先订阅层级，再挂在其下的实际主题。
+    /// 深度优先展开订阅树：每个节点先出自己这一行，再递归下级。
+    /// 收起的节点不深入；同级下级与总行数都有上限，洪峰下面板不被打爆。
     fn push_tree_rows(
         &self,
         node: &TopicTreeNode,
+        subs: &[Subscription],
         depth: usize,
         now_ms: i64,
         out: &mut Vec<gpui_kit::AnyElement>,
         cx: &mut Context<Self>,
     ) {
         let collapsed = self.sub_tree_collapsed.contains(&node.path);
-        let togglable = !node.children.is_empty() || !node.observed_children.is_empty();
         let row = if node.subscription.is_some() {
-            self.render_subscription_row(node, depth, now_ms, collapsed, togglable, cx)
+            self.render_subscription_row(node, depth, now_ms, collapsed, cx)
         } else {
-            self.render_prefix_row(node, depth, now_ms, collapsed, togglable, cx)
+            self.render_topic_row(node, subs, depth, now_ms, collapsed, cx)
         };
         out.push(row);
-        if collapsed {
+        if collapsed || out.len() >= MAX_TREE_ROWS {
             return;
         }
-        for child in &node.children {
-            self.push_tree_rows(child, depth + 1, now_ms, out, cx);
+        for child in node.children.iter().take(MAX_CHILD_ROWS) {
+            self.push_tree_rows(child, subs, depth + 1, now_ms, out, cx);
+            if out.len() >= MAX_TREE_ROWS {
+                return;
+            }
         }
-        // 单个订阅下的实际主题最多渲染 150 行，其余用计数提示，避免面板被流量打爆
-        const MAX_OBSERVED_ROWS: usize = 150;
-        for observed in node.observed_children.iter().take(MAX_OBSERVED_ROWS) {
-            out.push(self.render_observed_row(node, observed, depth + 1, now_ms, cx));
+        if node.children.len() > MAX_CHILD_ROWS {
+            out.push(self.render_note_row(
+                depth + 1,
+                &i18n::tf(
+                    "sub.tree_more",
+                    &[("n", &(node.children.len() - MAX_CHILD_ROWS))],
+                ),
+                cx,
+            ));
         }
-        if node.observed_children.len() > MAX_OBSERVED_ROWS {
-            out.push(
-                div()
-                    .pl(px(6.0 + (depth + 1) as f32 * 12.0 + 14.0))
-                    .pb(px(2.))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(i18n::tf(
-                        "sub.tree_more",
-                        &[("n", &(node.observed_children.len() - MAX_OBSERVED_ROWS))],
-                    ))
-                    .into_any_element(),
-            );
+        if let Some(folded) = &node.folded
+            && folded.count > 0
+        {
+            out.push(self.render_note_row(
+                depth + 1,
+                &i18n::tf(
+                    "sub.tree_folded",
+                    &[
+                        ("topics", &folded.topics),
+                        ("count", &Self::fmt_count(folded.count)),
+                    ],
+                ),
+                cx,
+            ));
         }
+    }
+
+    /// 树内的说明行：「还有 N 项」「另有 N 个主题已折叠」等。
+    fn render_note_row(
+        &self,
+        depth: usize,
+        text: &str,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        div()
+            .pl(px(6.0 + depth as f32 * 12.0 + 14.0))
+            .pr_2()
+            .pb(px(2.))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(text.to_string())
+            .into_any_element()
     }
 
     /// 折叠/展开按钮；无子节点时占位保持缩进对齐。
@@ -733,24 +790,45 @@ impl ConnectionView {
         }
     }
 
-    /// 非订阅的中间层级：点击按该前缀过滤（`prefix/#`）。
-    fn render_prefix_row(
+    /// 主题层级行：显示这一层的段名与子树流量，与订阅行共用一套缩进。
+    /// 没有下级的是具体主题（带匹配订阅的色点），点击按该主题精确过滤；
+    /// 有下级的是层级，点击按 `前缀/#` 过滤。
+    fn render_topic_row(
         &self,
         node: &TopicTreeNode,
+        subs: &[Subscription],
         depth: usize,
         now_ms: i64,
         collapsed: bool,
-        togglable: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let muted_fg = cx.theme().muted_foreground;
         let hover_bg = cx.theme().muted;
-        let filter = format!("{}/#", node.path);
+        let leaf = !node.has_children;
+        // 根节点 path 为空，拼出来正好是 `/#`
+        let filter = if leaf {
+            node.path.clone()
+        } else {
+            format!("{}/#", node.path)
+        };
         let active = self.sub_filter.as_deref() == Some(filter.as_str());
         let click_filter = filter.clone();
+        // 具体主题带上最具体匹配订阅的颜色，与消息流的着色对得上
+        let color = leaf
+            .then(|| most_specific_subscription(subs, &node.path))
+            .flatten()
+            .and_then(|s| s.color);
+        let mark = if let Some(hue) = color {
+            div().size(px(6.)).rounded_full().bg(hue_color(hue))
+        } else if leaf {
+            div().size(px(6.)).rounded_full().bg(muted_fg)
+        } else {
+            div()
+        };
+        let tip_path = node.path.clone();
         h_flex()
-            .id(SharedString::from(format!("sub-tree-prefix-{}", node.path)))
-            .gap_1()
+            .id(SharedString::from(format!("sub-tree-topic-{}", node.path)))
+            .gap_1p5()
             .items_center()
             .pl(px(6.0 + depth as f32 * 12.0))
             .pr_2()
@@ -758,16 +836,29 @@ impl ConnectionView {
             .rounded_md()
             .when(active, |t| t.bg(cx.theme().secondary))
             .when(!active, |t| t.hover(move |this| this.bg(hover_bg)))
-            .child(self.tree_toggle(&node.path, collapsed, togglable, cx))
+            .child(self.tree_toggle(&node.path, collapsed, node.has_children, cx))
+            // 占位与订阅行的颜色按钮同宽（实测 16px），两种行的文本起点对齐
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(mark),
+            )
             .child(
                 h_flex()
                     .id(SharedString::from(format!(
-                        "sub-tree-prefix-click-{}",
+                        "sub-tree-topic-click-{}",
                         node.path
                     )))
                     .flex_1()
                     .min_w(px(0.))
                     .cursor_pointer()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(SharedString::from(tip_path.clone())).build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sub_filter =
                             if this.sub_filter.as_deref() == Some(click_filter.as_str()) {
@@ -782,95 +873,16 @@ impl ConnectionView {
                             .flex_1()
                             .min_w(px(0.))
                             .text_sm()
-                            .text_color(muted_fg)
+                            .when(!leaf, |t| t.text_color(muted_fg))
                             .overflow_hidden()
                             .text_ellipsis()
                             .child(node.display_segment().to_string()),
                     ),
             )
             .children(Self::render_traffic(
-                node.count,
+                node.total,
                 node.rate,
                 node.last_seen_ms,
-                now_ms,
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    /// 实际收到的具体主题（挂在最能解释它的订阅节点下）。
-    fn render_observed_row(
-        &self,
-        parent: &TopicTreeNode,
-        observed: &ObservedTopic,
-        depth: usize,
-        now_ms: i64,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        let muted_fg = cx.theme().muted_foreground;
-        let hover_bg = cx.theme().muted;
-        let active = self.sub_filter.as_deref() == Some(observed.topic.as_str());
-        let topic = observed.topic.clone();
-        let click_topic = topic.clone();
-        let dot = match parent.subscription.as_ref().and_then(|s| s.color) {
-            Some(color) => div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(hue_color(color))
-                .flex_shrink_0(),
-            None => div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(muted_fg)
-                .flex_shrink_0(),
-        };
-        h_flex()
-            .id(SharedString::from(format!(
-                "sub-tree-topic-{}-{topic}",
-                parent.path
-            )))
-            .gap_1p5()
-            .items_center()
-            .pl(px(6.0 + depth as f32 * 12.0 + 14.0))
-            .pr_2()
-            .py_0p5()
-            .rounded_md()
-            .when(active, |t| t.bg(cx.theme().secondary))
-            .when(!active, |t| t.hover(move |this| this.bg(hover_bg)))
-            .child(dot)
-            .child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "sub-tree-topic-click-{}-{topic}",
-                        parent.path
-                    )))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sub_filter =
-                            if this.sub_filter.as_deref() == Some(click_topic.as_str()) {
-                                None
-                            } else {
-                                Some(click_topic.clone())
-                            };
-                        this.on_filter_changed(cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(topic.clone()),
-                    ),
-            )
-            .children(Self::render_traffic(
-                observed.count,
-                observed.rate,
-                Some(observed.last_seen_ms),
                 now_ms,
                 cx,
             ))
@@ -884,12 +896,24 @@ impl ConnectionView {
         depth: usize,
         now_ms: i64,
         collapsed: bool,
-        togglable: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let Some(sub) = node.subscription.as_ref() else {
             return div().into_any_element();
         };
+        // 订阅行的条数是它自己匹配到的消息数。精确订阅同时是具体主题：
+        // 停用后若仍被别的订阅收到，明细会比匹配数多，取较大者
+        let matched = node.matched.as_ref();
+        let observed = node.observed.as_ref();
+        let count = matched
+            .map_or(0, |m| m.count)
+            .max(observed.map_or(0, |o| o.count));
+        let rate = observed.map_or(0.0, |o| o.rate);
+        let last_seen = (count > 0).then(|| {
+            matched
+                .map_or(0, |m| m.last_seen_ms)
+                .max(observed.map_or(0, |o| o.last_seen_ms))
+        });
         let hover_bg = cx.theme().muted;
         let muted_fg = cx.theme().muted_foreground;
         let enabled = sub.enabled;
@@ -1087,6 +1111,16 @@ impl ConnectionView {
                         this.on_filter_changed(cx);
                     }))
             })
+            // 行内只显示最后一段（尾斜杠订阅更是只剩一个 `/`）；
+            // 完整过滤器与尾斜杠的语义放在提示里
+            .tooltip({
+                let text = if sub.topic.ends_with('/') {
+                    format!("{} — {}", sub.topic, i18n::t("sub.trailing_slash_hint"))
+                } else {
+                    sub.topic.clone()
+                };
+                move |window, cx| Tooltip::new(SharedString::from(text.clone())).build(window, cx)
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -1126,16 +1160,10 @@ impl ConnectionView {
             .when(is_active, |t| t.bg(cx.theme().secondary))
             .when(!is_active, |t| t.hover(move |this| this.bg(hover_bg)))
             .when(!enabled, |t| t.opacity(0.55))
-            .child(self.tree_toggle(&node.path, collapsed, togglable, cx))
+            .child(self.tree_toggle(&node.path, collapsed, node.has_children, cx))
             .child(color_btn)
             .child(click_zone)
-            .children(Self::render_traffic(
-                node.count,
-                node.rate,
-                node.last_seen_ms,
-                now_ms,
-                cx,
-            ))
+            .children(Self::render_traffic(count, rate, last_seen, now_ms, cx))
             .child(
                 div()
                     .text_xs()
