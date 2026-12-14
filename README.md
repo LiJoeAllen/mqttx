@@ -3,8 +3,6 @@
 使用 **Rust + [gpui-kit](https://github.com/longbridge/gpui-kit)**（基于 [GPUI](https://github.com/zed-industries/zed)）重写的 MQTT 调试客户端，对标官方 [MQTTX](https://mqttx.app)。
 纯 Rust 实现：MQTT 引擎、数据持久化与原生 UI 同属一个轻量二进制，无 Electron/WebView 运行时。
 
-> 早期 Tauri + Vue 实现已归档到 [`tauri-legacy`](../../archive/tauri-legacy.tar.gz) 分支，本项目仅维护 `app/` 原生实现。
-
 ## 功能特性
 
 - **双协议支持** — MQTT 5.0 与 MQTT 3.1.1（[`rumqttc-next`](https://crates.io/crates/rumqttc-v5-next)）
@@ -293,13 +291,6 @@ MQTT 会话（`--headless` 强制无头，`--bridge` 强制桥接并在缺失时
 
 注意：GUI 的 OTA 只替换 `mqttx.exe`；`mqttx-cli.exe` 需随 Setup.exe 升级或下载新的
 CLI 归档。
-
-## 与 Tauri 版本的差异
-
-- 单一 Rust 二进制（release ~17MB），无需打包 Node/WebView 资源
-- MQTT 引擎从 Tauri 命令模型改为独立 tokio runtime + 事件通道，UI 直接订阅
-- 数据存储从浏览器 `localStorage` 迁移到系统数据目录下的 JSON 文件
-- 新增 TLS/WSS 传输、负载格式（Base64/Hex）、遗嘱消息、连接测试等能力
 
 ## 许可
 
