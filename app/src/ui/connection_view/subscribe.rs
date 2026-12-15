@@ -100,12 +100,30 @@ impl ConnectionView {
         sub.enabled = !sub.enabled;
         let enabled = sub.enabled;
         let topic = sub.topic.clone();
-        // 停用的订阅不再参与消息过滤，指向它的过滤一并清掉
-        let filter_cleared = !enabled && self.sub_filter.as_deref() == Some(topic.as_str());
+        let conn = self.conn_id.clone();
+        // 停用的订阅不再参与消息过滤：指向它的过滤（精确主题、通配符下的
+        // 实际主题过滤）一并清掉；若还有其它启用订阅覆盖同一过滤则保留
+        let filter_cleared = !enabled
+            && self.sub_filter.as_deref().is_some_and(|f| {
+                let owned = f == topic
+                    || (!f.contains('+')
+                        && !f.contains('#')
+                        && super::util::topic_matches(&topic, f));
+                owned
+                    && self
+                        .with_app(cx, |app| {
+                            !app.subscriptions.iter().any(|s| {
+                                s.connection_id == conn
+                                    && s.enabled
+                                    && s.id != sub_id
+                                    && super::util::topic_matches(&s.topic, f)
+                            })
+                        })
+                        .unwrap_or(true)
+            });
         if filter_cleared {
             self.sub_filter = None;
         }
-        let conn = self.conn_id.clone();
         self.upsert_subscription(sub.clone(), cx);
         if self.engine.is_connected(&conn) {
             if enabled {

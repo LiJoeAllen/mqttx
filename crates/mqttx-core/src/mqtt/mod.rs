@@ -112,6 +112,12 @@ pub struct MqttEngine {
     /// 各连接最近一次状态（由 [`MqttEngine::emit`] 集中更新，CLI / 桥接查询）
     statuses: Mutex<HashMap<String, StatusSnapshot>>,
     status_cv: Condvar,
+    /// 订阅/退订操作串行门：同一时刻只向 broker 发送一个订阅变更，避免
+    /// “停用后立刻启用”两个并发任务乱序落地，UI 眼标与真实订阅状态不一致
+    sub_gate: Arc<tokio::sync::Mutex<()>>,
+    /// 每个 (连接, 主题) 最新一次订阅操作的序号：被更新操作覆盖的旧任务直接跳过
+    sub_epochs: Mutex<HashMap<(String, String), u64>>,
+    next_sub_epoch: AtomicU64,
 }
 
 fn now_ms() -> i64 {
@@ -214,7 +220,27 @@ impl MqttEngine {
             dropped: AtomicU64::new(0),
             statuses: Mutex::new(HashMap::new()),
             status_cv: Condvar::new(),
+            sub_gate: Arc::new(tokio::sync::Mutex::new(())),
+            sub_epochs: Mutex::new(HashMap::new()),
+            next_sub_epoch: AtomicU64::new(1),
         })
+    }
+
+    /// 登记一次订阅/退订操作并返回其序号；同 (连接, 主题) 的较新操作会覆盖旧序号。
+    fn register_sub_op(&self, connection_id: &str, topic: &str) -> u64 {
+        let epoch = self.next_sub_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut map) = self.sub_epochs.lock() {
+            map.insert((connection_id.to_string(), topic.to_string()), epoch);
+        }
+        epoch
+    }
+
+    /// 该操作序号是否仍是同 (连接, 主题) 的最新请求。
+    fn is_latest_sub_op(&self, connection_id: &str, topic: &str, epoch: u64) -> bool {
+        self.sub_epochs.lock().ok().and_then(|map| {
+            map.get(&(connection_id.to_string(), topic.to_string()))
+                .copied()
+        }) == Some(epoch)
     }
 
     /// 当前连接状态；未知连接返回 `None`。
@@ -512,6 +538,9 @@ impl MqttEngine {
     /// 主动断开。`notify` 为 true 时发出 Disconnected 状态（用户操作）。
     pub fn close(&self, id: &str, user_initiated: bool) {
         let handle = self.conns.lock().unwrap().remove(id);
+        if let Ok(mut map) = self.sub_epochs.lock() {
+            map.retain(|(conn, _), _| conn != id);
+        }
         if let Some(h) = handle {
             let _ = h.cancel_tx.send(true);
             let connected = h.connected.clone();
@@ -706,9 +735,15 @@ impl MqttEngine {
         opts: SubscribeOptions,
     ) {
         let engine = Arc::clone(self);
+        let epoch = self.register_sub_op(&connection_id, &sub.topic);
+        let gate = Arc::clone(&self.sub_gate);
         self.spawn(async move {
+            let _gate = gate.lock().await;
+            if !engine.is_latest_sub_op(&connection_id, &sub.topic, epoch) {
+                return;
+            }
             let _ = engine
-                .subscribe_with_options_inner(connection_id, sub, opts, None)
+                .subscribe_with_options_inner(connection_id, sub, opts, None, epoch)
                 .await;
         });
     }
@@ -722,9 +757,16 @@ impl MqttEngine {
     ) -> TrackResult {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let engine = Arc::clone(self);
+        let epoch = self.register_sub_op(&connection_id, &sub.topic);
+        let gate = Arc::clone(&self.sub_gate);
         self.spawn(async move {
+            let _gate = gate.lock().await;
+            if !engine.is_latest_sub_op(&connection_id, &sub.topic, epoch) {
+                let _ = tx.send(Err("superseded by a newer subscription operation".into()));
+                return;
+            }
             let _ = engine
-                .subscribe_with_options_inner(connection_id, sub, opts, Some(tx))
+                .subscribe_with_options_inner(connection_id, sub, opts, Some(tx), epoch)
                 .await;
         });
         rx
@@ -736,19 +778,22 @@ impl MqttEngine {
         sub: Subscription,
         opts: SubscribeOptions,
         result_tx: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+        epoch: u64,
     ) -> Result<(), String> {
         let Some(client) = self.client_of(&connection_id) else {
             let ui_error = i18n::t("engine.connection_not_found").to_string();
             if let Some(tx) = result_tx {
                 let _ = tx.send(Err("connection not found".into()));
             }
-            self.emit(EngineEvent::SubscribeResult {
-                connection_id,
-                topic: sub.topic,
-                qos: sub.qos,
-                ok: false,
-                error: Some(ui_error.clone()),
-            });
+            if self.is_latest_sub_op(&connection_id, &sub.topic, epoch) {
+                self.emit(EngineEvent::SubscribeResult {
+                    connection_id,
+                    topic: sub.topic,
+                    qos: sub.qos,
+                    ok: false,
+                    error: Some(ui_error.clone()),
+                });
+            }
             return Err(ui_error);
         };
         self.log(
@@ -830,20 +875,32 @@ impl MqttEngine {
         if let Some(tx) = result_tx {
             let _ = tx.send(receiver_error.clone());
         }
-        self.emit(EngineEvent::SubscribeResult {
-            connection_id,
-            topic: sub.topic,
-            qos: sub.qos,
-            ok,
-            error: ui_error,
-        });
+        // 已被更新操作覆盖（例如快速点两次小眼睛）：旧结果不再回传 UI，
+        // 避免过期失败把刚恢复的订阅从列表里删掉
+        if self.is_latest_sub_op(&connection_id, &sub.topic, epoch) {
+            self.emit(EngineEvent::SubscribeResult {
+                connection_id,
+                topic: sub.topic,
+                qos: sub.qos,
+                ok,
+                error: ui_error,
+            });
+        }
         receiver_error
     }
 
     pub fn unsubscribe(self: &Arc<Self>, connection_id: String, topic: String) {
         let engine = Arc::clone(self);
+        let epoch = self.register_sub_op(&connection_id, &topic);
+        let gate = Arc::clone(&self.sub_gate);
         self.spawn(async move {
-            let _ = engine.unsubscribe_inner(connection_id, topic, false).await;
+            let _gate = gate.lock().await;
+            if !engine.is_latest_sub_op(&connection_id, &topic, epoch) {
+                return;
+            }
+            let _ = engine
+                .unsubscribe_inner(connection_id, topic, false, epoch)
+                .await;
         });
     }
 
@@ -855,8 +912,19 @@ impl MqttEngine {
     ) -> TrackResult {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let engine = Arc::clone(self);
+        let epoch = self.register_sub_op(&connection_id, &topic);
+        let gate = Arc::clone(&self.sub_gate);
         self.spawn(async move {
-            let _ = tx.send(engine.unsubscribe_inner(connection_id, topic, true).await);
+            let _gate = gate.lock().await;
+            if !engine.is_latest_sub_op(&connection_id, &topic, epoch) {
+                let _ = tx.send(Err("superseded by a newer subscription operation".into()));
+                return;
+            }
+            let _ = tx.send(
+                engine
+                    .unsubscribe_inner(connection_id, topic, true, epoch)
+                    .await,
+            );
         });
         rx
     }
@@ -866,6 +934,7 @@ impl MqttEngine {
         connection_id: String,
         topic: String,
         tracked: bool,
+        _epoch: u64,
     ) -> Result<(), String> {
         let Some(client) = self.client_of(&connection_id) else {
             return Err("connection not found".into());
@@ -1062,6 +1131,22 @@ mod tests {
             reason_code: None,
             session_present: None,
         }
+    }
+
+    #[test]
+    fn later_subscription_op_supersedes_earlier_for_same_topic() {
+        let (engine, _rx) = test_engine();
+        let first = engine.register_sub_op("c1", "/charging/c2s/");
+        let second = engine.register_sub_op("c1", "/charging/c2s/");
+        assert!(!engine.is_latest_sub_op("c1", "/charging/c2s/", first));
+        assert!(engine.is_latest_sub_op("c1", "/charging/c2s/", second));
+        // 不同主题 / 不同连接互不影响
+        let other = engine.register_sub_op("c1", "/other/#");
+        assert!(engine.is_latest_sub_op("c1", "/other/#", other));
+        assert!(engine.is_latest_sub_op("c1", "/charging/c2s/", second));
+        let other_conn = engine.register_sub_op("c2", "/charging/c2s/");
+        assert!(engine.is_latest_sub_op("c1", "/charging/c2s/", second));
+        assert!(engine.is_latest_sub_op("c2", "/charging/c2s/", other_conn));
     }
 
     #[test]
