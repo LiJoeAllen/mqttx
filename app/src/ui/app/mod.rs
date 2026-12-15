@@ -11,6 +11,7 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
@@ -45,6 +46,30 @@ mod titlebar;
 use theme::apply_theme;
 
 const MAX_LOGS: usize = 3000;
+/// 可拖动分栏默认宽度与范围（逻辑像素）。持久化值读取/写入都按该范围收敛，
+/// 避免旧状态或手改 ui-state.json 把某一栏挤到不可用。
+pub(crate) const SIDEBAR_WIDTH_DEFAULT: f32 = 264.;
+pub(crate) const SIDEBAR_WIDTH_MIN: f32 = 180.;
+pub(crate) const SIDEBAR_WIDTH_MAX: f32 = 420.;
+pub(crate) const SUBS_WIDTH_DEFAULT: f32 = 248.;
+pub(crate) const SUBS_WIDTH_MIN: f32 = 180.;
+pub(crate) const SUBS_WIDTH_MAX: f32 = 440.;
+pub(crate) const DETAIL_WIDTH_DEFAULT: f32 = 340.;
+pub(crate) const DETAIL_WIDTH_MIN: f32 = 240.;
+pub(crate) const DETAIL_WIDTH_MAX: f32 = 640.;
+pub(crate) const PRESETS_LIST_WIDTH_DEFAULT: f32 = 260.;
+pub(crate) const PRESETS_LIST_WIDTH_MIN: f32 = 180.;
+pub(crate) const PRESETS_LIST_WIDTH_MAX: f32 = 380.;
+pub(crate) const ALIYUN_LIST_WIDTH_DEFAULT: f32 = 160.;
+pub(crate) const ALIYUN_LIST_WIDTH_MIN: f32 = 110.;
+pub(crate) const ALIYUN_LIST_WIDTH_MAX: f32 = 300.;
+
+fn clamp_width(value: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
+    value
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
 /// 引擎 → UI 的事件队列容量（有界，见 `MqttEngine::emit` 的丢弃策略）
 const EVENT_QUEUE_CAPACITY: usize = 1024;
 
@@ -145,6 +170,14 @@ pub struct MqttXApp {
     pinned: bool,
     /// 连接侧栏抽屉收起状态（Ctrl+B / rail 按钮切换，随 ui-state 持久化）
     sidebar_collapsed: bool,
+    /// 可拖动分栏宽度（逻辑像素，随 ui-state 持久化）
+    sidebar_width: f32,
+    subs_width: f32,
+    detail_width: f32,
+    presets_list_width: f32,
+    aliyun_list_width: f32,
+    /// 侧栏 ↔ 主区分栏状态（拖拽中由组件维护）
+    sidebar_resize: Entity<ResizableState>,
     /// 上次窗口帧（大小/位置/最大化），bounds 观察器更新，随 ui-state 落盘
     last_window_frame: Option<WindowFrame>,
     /// 最近一次窗口帧变化的时刻：泵据此判断是否已静止满 500ms 才写盘
@@ -673,6 +706,8 @@ impl MqttXApp {
             });
         }
 
+        let sidebar_resize = cx.new(|_| ResizableState::default());
+
         Self {
             storage,
             engine,
@@ -706,6 +741,37 @@ impl MqttXApp {
             _appearance_obs: appearance_obs,
             pinned: false,
             sidebar_collapsed: ui_state.sidebar_collapsed,
+            sidebar_width: clamp_width(
+                ui_state.sidebar_width,
+                SIDEBAR_WIDTH_DEFAULT,
+                SIDEBAR_WIDTH_MIN,
+                SIDEBAR_WIDTH_MAX,
+            ),
+            subs_width: clamp_width(
+                ui_state.subs_width,
+                SUBS_WIDTH_DEFAULT,
+                SUBS_WIDTH_MIN,
+                SUBS_WIDTH_MAX,
+            ),
+            detail_width: clamp_width(
+                ui_state.detail_width,
+                DETAIL_WIDTH_DEFAULT,
+                DETAIL_WIDTH_MIN,
+                DETAIL_WIDTH_MAX,
+            ),
+            presets_list_width: clamp_width(
+                ui_state.presets_list_width,
+                PRESETS_LIST_WIDTH_DEFAULT,
+                PRESETS_LIST_WIDTH_MIN,
+                PRESETS_LIST_WIDTH_MAX,
+            ),
+            aliyun_list_width: clamp_width(
+                ui_state.aliyun_list_width,
+                ALIYUN_LIST_WIDTH_DEFAULT,
+                ALIYUN_LIST_WIDTH_MIN,
+                ALIYUN_LIST_WIDTH_MAX,
+            ),
+            sidebar_resize,
             // 初始值取持久化的上次窗口帧：用户未拖动/缩放时（观察器未触发）
             // 落盘不得把它抹掉
             last_window_frame: ui_state.window,
@@ -764,17 +830,45 @@ impl Render for MqttXApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_titlebar(window, cx))
-            .child(
+            .child(if self.sidebar_collapsed {
+                // 连接侧栏抽屉收起：只剩窄 rail（Ctrl+B 或 rail 按钮拉回）
                 h_flex()
                     .flex_1()
                     .min_h(px(0.))
-                    // 连接侧栏抽屉：收起时只剩窄 rail（Ctrl+B 或 rail 按钮拉回）
-                    .child(if self.sidebar_collapsed {
-                        self.render_sidebar_rail(cx).into_any_element()
-                    } else {
-                        self.render_sidebar(window, cx).into_any_element()
-                    })
-                    .child(self.render_main(window, cx)),
-            )
+                    .child(self.render_sidebar_rail(cx).into_any_element())
+                    .child(self.render_main(window, cx))
+                    .into_any_element()
+            } else {
+                let width = self.sidebar_width;
+                let weak = cx.entity().downgrade();
+                let sidebar = self.render_sidebar(window, cx).into_any_element();
+                let main = self.render_main(window, cx).into_any_element();
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(
+                        h_resizable("app-shell")
+                            .with_state(&self.sidebar_resize)
+                            .on_resize(move |state, _, cx| {
+                                if let Some(size) = state.read(cx).sizes().first() {
+                                    let width = size.as_f32();
+                                    let _ = weak.update(cx, |app, cx| {
+                                        app.set_sidebar_width(width);
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(
+                                resizable_panel()
+                                    .size(px(width))
+                                    .size_range(px(SIDEBAR_WIDTH_MIN)..px(SIDEBAR_WIDTH_MAX))
+                                    .fixed()
+                                    .child(sidebar),
+                            )
+                            .child(resizable_panel().child(main)),
+                    )
+                    .into_any_element()
+            })
     }
 }

@@ -597,8 +597,8 @@ impl ConnectionView {
         }
 
         v_flex()
-            .w(px(248.))
-            .flex_shrink_0()
+            .w_full()
+            .min_w(px(0.))
             .h_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)

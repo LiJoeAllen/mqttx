@@ -14,7 +14,7 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::message_scroller::MessageScrollerState;
-use gpui_kit::component::resizable::ResizableState;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::SelectEvent;
 use gpui_kit::component::select::SelectState;
@@ -26,8 +26,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription as InputSubscription, Window, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription as InputSubscription, Window, div, px,
 };
 
 use crate::model::{ConnectionConfig, MqttRecord};
@@ -221,7 +221,9 @@ pub struct ConnectionView {
     visible_key: Option<VisibleKey>,
     /// 消息列表虚拟滚动状态（tail follow / 回到最新）
     scroller: Entity<MessageScrollerState>,
-    /// 消息列表 + 详情的分栏状态（会话内保留拖拽宽度）
+    /// 订阅面板 ↔ 工作区的分栏状态
+    subs_resize: Entity<ResizableState>,
+    /// 消息列表 + 详情的分栏状态（宽度随 ui-state 持久化）
     split_state: Entity<ResizableState>,
     /// 右侧详情面板的焦点句柄：点行后把焦点交给详情，Esc 在面板内关闭
     detail_focus: gpui_kit::FocusHandle,
@@ -294,6 +296,7 @@ impl ConnectionView {
         let preset_name =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("pub.preset_name_hint")));
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let subs_resize = cx.new(|_| ResizableState::default());
         let split_state = cx.new(|_| ResizableState::default());
         let detail_focus = cx.focus_handle();
         let _user_props_sub = cx.subscribe(&user_props, |this, _, _: &KvEditorEvent, cx| {
@@ -341,6 +344,7 @@ impl ConnectionView {
             visible: Rc::new(RefCell::new(VecDeque::new())),
             visible_key: None,
             scroller,
+            subs_resize,
             split_state,
             detail_focus,
             _filter_sub,
@@ -433,55 +437,90 @@ impl ConnectionView {
 impl Render for ConnectionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.panel;
+        let workspace = v_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(
+                TabBar::new("workspace-tabs")
+                    .segmented()
+                    .selected_index(if panel == Panel::Messages { 0 } else { 1 })
+                    .child(
+                        Tab::new()
+                            .label(i18n::t("connview.messages"))
+                            .selected(panel == Panel::Messages)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.panel = Panel::Messages;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Tab::new()
+                            .label(i18n::t("connview.logs"))
+                            .selected(panel == Panel::Logs)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.panel = Panel::Logs;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(match panel {
+                Panel::Messages => self.render_messages(cx).into_any_element(),
+                Panel::Logs => self.render_logs(cx).into_any_element(),
+            })
+            .into_any_element();
+        let body = if self.subs_collapsed {
+            h_flex()
+                .flex_1()
+                .min_h(px(0.))
+                // 订阅面板抽屉：收起时只剩窄 rail
+                .child(self.render_subs_rail(cx).into_any_element())
+                .child(workspace)
+                .into_any_element()
+        } else {
+            let subs_width = self
+                .with_app(cx, |app| app.subs_width())
+                .unwrap_or(crate::ui::app::SUBS_WIDTH_DEFAULT);
+            let subs = self.render_subscriptions(cx).into_any_element();
+            let app_weak = self.app.clone();
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .child(
+                    h_resizable(SharedString::from(format!("conn-body-{}", self.conn_id)))
+                        .with_state(&self.subs_resize)
+                        .on_resize(move |state, _, cx| {
+                            if let Some(size) = state.read(cx).sizes().first() {
+                                let width = size.as_f32();
+                                if let Some(app) = app_weak.upgrade() {
+                                    app.update(cx, |app, cx| {
+                                        app.set_subs_width(width);
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
+                        .child(
+                            resizable_panel()
+                                .size(px(subs_width))
+                                .size_range(
+                                    px(crate::ui::app::SUBS_WIDTH_MIN)
+                                        ..px(crate::ui::app::SUBS_WIDTH_MAX),
+                                )
+                                .fixed()
+                                .child(subs),
+                        )
+                        .child(resizable_panel().child(workspace)),
+                )
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .min_w(px(0.))
             .child(self.render_top_bar(cx))
             .child(self.render_subscribe_bar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    // 订阅面板抽屉：收起时只剩窄 rail
-                    .child(if self.subs_collapsed {
-                        self.render_subs_rail(cx).into_any_element()
-                    } else {
-                        self.render_subscriptions(cx).into_any_element()
-                    })
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .child(
-                                TabBar::new("workspace-tabs")
-                                    .segmented()
-                                    .selected_index(if panel == Panel::Messages { 0 } else { 1 })
-                                    .child(
-                                        Tab::new()
-                                            .label(i18n::t("connview.messages"))
-                                            .selected(panel == Panel::Messages)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.panel = Panel::Messages;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Tab::new()
-                                            .label(i18n::t("connview.logs"))
-                                            .selected(panel == Panel::Logs)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.panel = Panel::Logs;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(match panel {
-                                Panel::Messages => self.render_messages(cx).into_any_element(),
-                                Panel::Logs => self.render_logs(cx).into_any_element(),
-                            }),
-                    ),
-            )
+            .child(body)
             .child(if self.publish_collapsed {
                 self.render_publish_rail(cx).into_any_element()
             } else {

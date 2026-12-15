@@ -7,6 +7,7 @@ use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
@@ -59,6 +60,7 @@ struct PresetsDialog {
     show_v5: bool,
     dirty: bool,
     name_error: Option<SharedString>,
+    split_state: Entity<ResizableState>,
     _search_sub: Subscription,
     _field_subs: Vec<Subscription>,
     _user_props_sub: Subscription,
@@ -165,6 +167,7 @@ impl PresetsDialog {
                 cx.notify();
             }
         });
+        let split_state = cx.new(|_| ResizableState::default());
 
         let mut field_subs = Vec::new();
         field_subs.push(cx.subscribe(&name, |this, _, ev: &InputEvent, cx| {
@@ -240,6 +243,7 @@ impl PresetsDialog {
             show_v5: false,
             dirty: false,
             name_error: None,
+            split_state,
             _search_sub,
             _field_subs: field_subs,
             _user_props_sub,
@@ -942,64 +946,79 @@ impl Render for PresetsDialog {
                 .child(field(i18n::t("preset.user_props"), self.user_props.clone()));
         }
 
-        h_flex()
-            .gap_3()
+        // 左：列表 + 新建（可拖动宽度）
+        let left = v_flex()
             .w_full()
-            // 左：列表 + 新建
+            .min_w(px(0.))
+            .gap_1()
             .child(
-                v_flex()
-                    .w(px(260.))
-                    .flex_shrink_0()
-                    .gap_1()
+                h_flex()
+                    .justify_between()
+                    .items_center()
                     .child(
                         h_flex()
-                            .justify_between()
+                            .gap_1()
                             .items_center()
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(i18n::t("preset.section")),
-                                    )
-                                    .when(self.dirty, |h| {
-                                        h.child(badge(
-                                            i18n::t("preset.unsaved"),
-                                            warning_bg,
-                                            warning,
-                                        ))
-                                    }),
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(i18n::t("preset.section")),
                             )
-                            .child(
-                                Button::new("preset-new")
-                                    .icon(IconName::Plus)
-                                    .label(i18n::t("common.new"))
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_new(window, cx);
-                                    })),
-                            ),
+                            .when(self.dirty, |h| {
+                                h.child(badge(i18n::t("preset.unsaved"), warning_bg, warning))
+                            }),
                     )
-                    .child(Input::new(&self.search).small().w_full())
-                    .child(div().text_xs().text_color(muted).child(i18n::tf(
-                        "preset.count",
-                        &[("n", &self.presets.len().to_string())],
-                    )))
                     .child(
-                        v_flex()
-                            .id("preset-list")
-                            .gap_0p5()
-                            .max_h(px(460.))
-                            .overflow_y_scrollbar()
-                            .child(list),
+                        Button::new("preset-new")
+                            .icon(IconName::Plus)
+                            .label(i18n::t("common.new"))
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_new(window, cx);
+                            })),
                     ),
             )
+            .child(Input::new(&self.search).small().w_full())
+            .child(div().text_xs().text_color(muted).child(i18n::tf(
+                "preset.count",
+                &[("n", &self.presets.len().to_string())],
+            )))
+            .child(
+                v_flex()
+                    .id("preset-list")
+                    .gap_0p5()
+                    .max_h(px(460.))
+                    .overflow_y_scrollbar()
+                    .child(list),
+            );
+        let list_width = self.app.read(cx).presets_list_width();
+        let app_entity = self.app.clone();
+        h_resizable("preset-manager-split")
+            .with_state(&self.split_state)
+            .on_resize(move |state, _, cx| {
+                if let Some(size) = state.read(cx).sizes().first() {
+                    let width = size.as_f32();
+                    app_entity.update(cx, |app, cx| {
+                        app.set_presets_list_width(width);
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                resizable_panel()
+                    .size(px(list_width))
+                    .size_range(
+                        px(crate::ui::app::PRESETS_LIST_WIDTH_MIN)
+                            ..px(crate::ui::app::PRESETS_LIST_WIDTH_MAX),
+                    )
+                    .fixed()
+                    .pr_3()
+                    .child(left),
+            )
             // 右：表单
-            .child(form)
+            .child(resizable_panel().child(form))
     }
 }
 

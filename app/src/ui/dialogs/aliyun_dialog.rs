@@ -3,6 +3,7 @@
 use crate::ui::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
@@ -43,6 +44,7 @@ struct AliyunDialog {
     device_id: Entity<InputState>,
     product_key: Entity<InputState>,
     device_secret: Entity<InputState>,
+    split_state: Entity<ResizableState>,
 }
 
 macro_rules! text_field {
@@ -66,10 +68,12 @@ impl AliyunDialog {
         // 表单已用 first 预填：selected 也指向它，否则"打开即保存"会用相同的
         // 内容 push 出一条重复预设（selected=None 走新建分支、另生成 uuid）
         let selected = (!presets.is_empty()).then_some(0);
+        let split_state = cx.new(|_| ResizableState::default());
         Self {
             app,
             presets,
             selected,
+            split_state,
             name: text_field!(cx, window, &first.name, i18n::t("aliyun.preset_name")),
             group: text_field!(cx, window, &first.group, i18n::t("aliyun.group")),
             instance_id: text_field!(cx, window, &first.instance_id, "post-cn-xxxx"),
@@ -255,135 +259,151 @@ impl AliyunDialog {
 
 impl Render for AliyunDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .gap_3()
+        // 左：预设列表（可拖动宽度）
+        let left = v_flex()
             .w_full()
-            // 左：预设列表
+            .min_w(px(0.))
+            .gap_1()
             .child(
-                v_flex()
-                    .w(px(160.))
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(i18n::t("aliyun.saved_presets")),
-                    )
-                    .children(self.presets.iter().enumerate().map(|(i, p)| {
-                        let selected = self.selected == Some(i);
-                        div()
-                            .id(("aliyun-preset", i))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .when(selected, |d| d.bg(cx.theme().secondary))
-                            .cursor_pointer()
-                            .child(p.name.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_preset(i, window, cx);
-                            }))
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(i18n::t("aliyun.saved_presets")),
+            )
+            .children(self.presets.iter().enumerate().map(|(i, p)| {
+                let selected = self.selected == Some(i);
+                div()
+                    .id(("aliyun-preset", i))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .when(selected, |d| d.bg(cx.theme().secondary))
+                    .cursor_pointer()
+                    .child(p.name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_preset(i, window, cx);
                     }))
-                    .child(
-                        Button::new("aliyun-new")
-                            .icon(IconName::Plus)
-                            .label(i18n::t("common.new"))
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_preset(window, cx);
-                            })),
-                    ),
-            )
-            // 右：表单
+            }))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.))
+                Button::new("aliyun-new")
+                    .icon(IconName::Plus)
+                    .label(i18n::t("common.new"))
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_preset(window, cx);
+                    })),
+            );
+        let right = v_flex()
+            .w_full()
+            .min_w(px(0.))
+            .gap_2()
+            .child(field(i18n::t("aliyun.preset_name"), Input::new(&self.name)))
+            .child(
+                h_flex()
                     .gap_2()
-                    .child(field(i18n::t("aliyun.preset_name"), Input::new(&self.name)))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.instance_id"),
-                                Input::new(&self.instance_id),
-                            )))
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(field(
-                                    i18n::t("aliyun.region"),
-                                    Input::new(&self.region),
-                                )),
-                            ),
-                    )
-                    .child(field(
-                        i18n::t("aliyun.auth_mode"),
-                        named_select(&self.auth_mode, i18n::t("aliyun.auth_mode")),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.access_key_id"),
-                                Input::new(&self.access_key_id),
-                            )))
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.access_key_secret"),
-                                Input::new(&self.access_key_secret).mask_toggle(),
-                            ))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.group_id"),
-                                Input::new(&self.group_id),
-                            )))
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.device_id"),
-                                Input::new(&self.device_id),
-                            ))),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.product_key"),
-                                Input::new(&self.product_key),
-                            )))
-                            .child(div().flex_1().min_w(px(0.)).child(field(
-                                i18n::t("aliyun.device_secret"),
-                                Input::new(&self.device_secret).mask_toggle(),
-                            ))),
-                    )
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.instance_id"),
+                        Input::new(&self.instance_id),
+                    )))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(i18n::t("aliyun.help")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_end()
-                            .child(
-                                Button::new("aliyun-save")
-                                    .label(i18n::t("aliyun.save_preset"))
-                                    .outline()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_preset(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("aliyun-connect")
-                                    .label(i18n::t("aliyun.generate_connect"))
-                                    .primary()
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.connect(window, cx)),
-                                    ),
-                            ),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(field(i18n::t("aliyun.region"), Input::new(&self.region))),
                     ),
             )
+            .child(field(
+                i18n::t("aliyun.auth_mode"),
+                named_select(&self.auth_mode, i18n::t("aliyun.auth_mode")),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.access_key_id"),
+                        Input::new(&self.access_key_id),
+                    )))
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.access_key_secret"),
+                        Input::new(&self.access_key_secret).mask_toggle(),
+                    ))),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.group_id"),
+                        Input::new(&self.group_id),
+                    )))
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.device_id"),
+                        Input::new(&self.device_id),
+                    ))),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.product_key"),
+                        Input::new(&self.product_key),
+                    )))
+                    .child(div().flex_1().min_w(px(0.)).child(field(
+                        i18n::t("aliyun.device_secret"),
+                        Input::new(&self.device_secret).mask_toggle(),
+                    ))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(i18n::t("aliyun.help")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("aliyun-save")
+                            .label(i18n::t("aliyun.save_preset"))
+                            .outline()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_preset(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("aliyun-connect")
+                            .label(i18n::t("aliyun.generate_connect"))
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                    ),
+            );
+        let list_width = self.app.read(cx).aliyun_list_width();
+        let app_entity = self.app.clone();
+        h_resizable("aliyun-split")
+            .with_state(&self.split_state)
+            .on_resize(move |state, _, cx| {
+                if let Some(size) = state.read(cx).sizes().first() {
+                    let width = size.as_f32();
+                    app_entity.update(cx, |app, cx| {
+                        app.set_aliyun_list_width(width);
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                resizable_panel()
+                    .size(px(list_width))
+                    .size_range(
+                        px(crate::ui::app::ALIYUN_LIST_WIDTH_MIN)
+                            ..px(crate::ui::app::ALIYUN_LIST_WIDTH_MAX),
+                    )
+                    .fixed()
+                    .pr_3()
+                    .child(left),
+            )
+            .child(resizable_panel().child(right))
     }
 }
 

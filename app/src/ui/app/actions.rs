@@ -124,7 +124,78 @@ impl MqttXApp {
             active_tab: self.active_tab.clone(),
             sidebar_collapsed: self.sidebar_collapsed,
             window: self.last_window_frame,
+            sidebar_width: Some(self.sidebar_width),
+            subs_width: Some(self.subs_width),
+            detail_width: Some(self.detail_width),
+            presets_list_width: Some(self.presets_list_width),
+            aliyun_list_width: Some(self.aliyun_list_width),
         });
+    }
+
+    pub(crate) fn subs_width(&self) -> f32 {
+        self.subs_width
+    }
+
+    pub(crate) fn detail_width(&self) -> f32 {
+        self.detail_width
+    }
+
+    pub(crate) fn presets_list_width(&self) -> f32 {
+        self.presets_list_width
+    }
+
+    pub(crate) fn aliyun_list_width(&self) -> f32 {
+        self.aliyun_list_width
+    }
+
+    pub(crate) fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = clamp_width(
+            Some(width),
+            SIDEBAR_WIDTH_DEFAULT,
+            SIDEBAR_WIDTH_MIN,
+            SIDEBAR_WIDTH_MAX,
+        );
+        self.persist_ui_state();
+    }
+
+    pub(crate) fn set_subs_width(&mut self, width: f32) {
+        self.subs_width = clamp_width(
+            Some(width),
+            SUBS_WIDTH_DEFAULT,
+            SUBS_WIDTH_MIN,
+            SUBS_WIDTH_MAX,
+        );
+        self.persist_ui_state();
+    }
+
+    pub(crate) fn set_detail_width(&mut self, width: f32) {
+        self.detail_width = clamp_width(
+            Some(width),
+            DETAIL_WIDTH_DEFAULT,
+            DETAIL_WIDTH_MIN,
+            DETAIL_WIDTH_MAX,
+        );
+        self.persist_ui_state();
+    }
+
+    pub(crate) fn set_presets_list_width(&mut self, width: f32) {
+        self.presets_list_width = clamp_width(
+            Some(width),
+            PRESETS_LIST_WIDTH_DEFAULT,
+            PRESETS_LIST_WIDTH_MIN,
+            PRESETS_LIST_WIDTH_MAX,
+        );
+        self.persist_ui_state();
+    }
+
+    pub(crate) fn set_aliyun_list_width(&mut self, width: f32) {
+        self.aliyun_list_width = clamp_width(
+            Some(width),
+            ALIYUN_LIST_WIDTH_DEFAULT,
+            ALIYUN_LIST_WIDTH_MIN,
+            ALIYUN_LIST_WIDTH_MAX,
+        );
+        self.persist_ui_state();
     }
 
     /// 一键创建并连接公共 broker（broker.emqx.io）：

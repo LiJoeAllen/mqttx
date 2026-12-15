@@ -276,6 +276,17 @@ pub struct UiState {
     /// 上次的窗口大小/位置与最大化状态，重启后恢复
     #[serde(default)]
     pub window: Option<WindowFrame>,
+    /// 可拖动分栏宽度（逻辑像素，None = 使用各面板默认值）
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
+    #[serde(default)]
+    pub subs_width: Option<f32>,
+    #[serde(default)]
+    pub detail_width: Option<f32>,
+    #[serde(default)]
+    pub presets_list_width: Option<f32>,
+    #[serde(default)]
+    pub aliyun_list_width: Option<f32>,
 }
 
 /// 窗口帧：原点 + 大小（逻辑像素）+ 是否最大化。
@@ -688,5 +699,31 @@ mod tests {
             "{ 这不是 JSON"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_state_layout_widths_roundtrip_and_old_state_defaults() {
+        let old: UiState = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.sidebar_width, None);
+        assert_eq!(old.subs_width, None);
+        assert_eq!(old.detail_width, None);
+        assert_eq!(old.presets_list_width, None);
+        assert_eq!(old.aliyun_list_width, None);
+
+        let state = UiState {
+            sidebar_width: Some(300.0),
+            subs_width: Some(320.0),
+            detail_width: Some(360.0),
+            presets_list_width: Some(240.0),
+            aliyun_list_width: Some(200.0),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let back: UiState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sidebar_width, Some(300.0));
+        assert_eq!(back.subs_width, Some(320.0));
+        assert_eq!(back.detail_width, Some(360.0));
+        assert_eq!(back.presets_list_width, Some(240.0));
+        assert_eq!(back.aliyun_list_width, Some(200.0));
     }
 }

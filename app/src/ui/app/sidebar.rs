@@ -201,9 +201,9 @@ impl MqttXApp {
         };
 
         v_flex()
-            .w(px(264.))
+            .w_full()
+            .min_w(px(0.))
             .h_full()
-            .flex_shrink_0()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             // 深色主题下侧边栏与主区同色，补一条分隔线保持边界可辨

@@ -326,9 +326,13 @@ impl ConnectionView {
         // 选中消息时右侧展开详情；未选中时列表占满宽度
         let body = if let Some(record) = self.detail_record.clone() {
             // 分栏必须放在有确定宽度的容器里：直接作为 flex 子项时，
-            // 面板组的 size_full 会被两个默认宽度撑开，
-            // 详情面板右侧的复制/关闭按钮被挤出窗口。
-            // 默认宽度收敛到常见窗口内（480+420），其余空间由组件按比例分配。
+            // 面板组的 size_full 会被初始宽度撑满，详情面板右侧的按钮会被挤出窗口。
+            // 两侧都保持可收缩：窄窗口下按比例收敛，不会把详情挤出右边界；
+            // 用户拖出的详情宽度随 ui-state 持久化，下次打开沿用。
+            let detail_width = self
+                .with_app(cx, |app| app.detail_width())
+                .unwrap_or(crate::ui::app::DETAIL_WIDTH_DEFAULT);
+            let app_weak = self.app.clone();
             div()
                 .flex_1()
                 .w_full()
@@ -337,16 +341,30 @@ impl ConnectionView {
                 .child(
                     h_resizable(SharedString::from(format!("msg-split-{}", self.conn_id)))
                         .with_state(&self.split_state)
+                        .on_resize(move |state, _, cx| {
+                            if let Some(size) = state.read(cx).sizes().get(1) {
+                                let width = size.as_f32();
+                                if let Some(app) = app_weak.upgrade() {
+                                    app.update(cx, |app, cx| {
+                                        app.set_detail_width(width);
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
                         .child(
                             resizable_panel()
                                 .size(px(480.))
-                                .size_range(px(280.)..px(1200.))
+                                .size_range(px(240.)..px(1200.))
                                 .child(list),
                         )
                         .child(
                             resizable_panel()
-                                .size(px(420.))
-                                .size_range(px(260.)..px(720.))
+                                .size(px(detail_width))
+                                .size_range(
+                                    px(crate::ui::app::DETAIL_WIDTH_MIN)
+                                        ..px(crate::ui::app::DETAIL_WIDTH_MAX),
+                                )
                                 .child(detail::render_detail(self, &record, cx)),
                         ),
                 )
