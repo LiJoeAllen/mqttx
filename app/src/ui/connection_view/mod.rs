@@ -225,6 +225,10 @@ pub struct ConnectionView {
     subs_resize: Entity<ResizableState>,
     /// 消息列表 + 详情的分栏状态（宽度随 ui-state 持久化）
     split_state: Entity<ResizableState>,
+    /// 消息流列宽拖动状态（时间/方向/主题/QoS/大小/负载）
+    columns_state: Entity<ResizableState>,
+    /// 列宽状态变化时重绘视图，让数据行与表头实时同步（拖拽中每帧刷新）
+    _columns_obs: InputSubscription,
     /// 右侧详情面板的焦点句柄：点行后把焦点交给详情，Esc 在面板内关闭
     detail_focus: gpui_kit::FocusHandle,
     /// 搜索框输入订阅（变化即取消暂停并重建可见列表）
@@ -298,6 +302,8 @@ impl ConnectionView {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let subs_resize = cx.new(|_| ResizableState::default());
         let split_state = cx.new(|_| ResizableState::default());
+        let columns_state = cx.new(|_| ResizableState::default());
+        let _columns_obs = cx.observe(&columns_state, |_, _, cx| cx.notify());
         let detail_focus = cx.focus_handle();
         let _user_props_sub = cx.subscribe(&user_props, |this, _, _: &KvEditorEvent, cx| {
             this.mark_preset_dirty(cx);
@@ -346,6 +352,8 @@ impl ConnectionView {
             scroller,
             subs_resize,
             split_state,
+            columns_state,
+            _columns_obs,
             detail_focus,
             _filter_sub,
             preset_name,

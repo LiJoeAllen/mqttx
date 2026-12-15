@@ -129,6 +129,7 @@ impl MqttXApp {
             detail_width: Some(self.detail_width),
             presets_list_width: Some(self.presets_list_width),
             aliyun_list_width: Some(self.aliyun_list_width),
+            message_column_widths: Some(self.message_column_widths.to_vec()),
         });
     }
 
@@ -146,6 +147,22 @@ impl MqttXApp {
 
     pub(crate) fn aliyun_list_width(&self) -> f32 {
         self.aliyun_list_width
+    }
+
+    pub(crate) fn message_column_widths(&self) -> [f32; 6] {
+        self.message_column_widths
+    }
+
+    pub(crate) fn set_message_column_widths(&mut self, widths: [f32; 6]) {
+        for (i, slot) in self.message_column_widths.iter_mut().enumerate() {
+            *slot = clamp_width(
+                Some(widths[i]),
+                MESSAGE_COLUMN_WIDTHS_DEFAULT[i],
+                MESSAGE_COLUMN_WIDTHS_MIN[i],
+                MESSAGE_COLUMN_WIDTHS_MAX[i],
+            );
+        }
+        self.persist_ui_state();
     }
 
     pub(crate) fn set_sidebar_width(&mut self, width: f32) {

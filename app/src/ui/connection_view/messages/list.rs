@@ -6,8 +6,12 @@ use gpui_kit::SharedString;
 use gpui_kit::StyleRefinement;
 use gpui_kit::WeakEntity;
 use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::component::resizable::{ResizablePanel, h_resizable, resizable_panel};
 
 use crate::model::{Direction, MqttRecord, Subscription};
+use crate::ui::app::{
+    MESSAGE_COLUMN_WIDTHS_DEFAULT, MESSAGE_COLUMN_WIDTHS_MAX, MESSAGE_COLUMN_WIDTHS_MIN,
+};
 use crate::ui::widgets::format_time;
 
 use super::super::util::pick_subscription_color;
@@ -27,7 +31,7 @@ pub(super) fn render_list(
     let filtering =
         !query.is_empty() || view.sub_filter.is_some() || view.msg_dir != DirFilter::All;
 
-    let header = render_header(cx);
+    let header = render_header(view, cx);
     if count == 0 {
         return v_flex()
             .flex_1()
@@ -85,6 +89,7 @@ pub(super) fn render_list(
     let records = view.visible.clone();
     let weak = cx.entity().downgrade();
     let selected = view.selected;
+    let widths = current_column_widths(view, cx);
 
     let list = MessageScroller::new(
         SharedString::from(format!("msg-scroller-{}", view.conn_id)),
@@ -97,6 +102,7 @@ pub(super) fn render_list(
             render_row(
                 cx,
                 &record,
+                widths,
                 selected == Some(record.seq),
                 sub_color,
                 show_millis,
@@ -120,32 +126,131 @@ pub(super) fn render_list(
         .into_any_element()
 }
 
-/// 与消息行共用同一列宽的固定列头。
-fn render_header(cx: &Context<ConnectionView>) -> impl IntoElement {
+/// 与消息行共用同一列宽的列头：六列都是可拖动分栏，拖拽时通过列宽状态
+/// 实时同步数据行（`_columns_obs` 重绘视图），松手后写入 ui-state。
+fn render_header(
+    view: &ConnectionView,
+    cx: &mut Context<ConnectionView>,
+) -> impl IntoElement + use<> {
     let muted = cx.theme().muted_foreground;
-    h_flex()
+    let border = cx.theme().border;
+    let saved = current_column_widths(view, cx);
+    let app_weak = view.app.clone();
+    div()
+        .w_full()
         .h(px(26.))
         .px_2()
-        .gap_2()
-        .items_center()
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(border)
+        .child(
+            h_resizable(SharedString::from(format!("msg-cols-{}", view.conn_id)))
+                .with_state(&view.columns_state)
+                .on_resize(move |state, _, cx| {
+                    let sizes = state.read(cx).sizes();
+                    if sizes.len() == 6 {
+                        let widths: [f32; 6] = std::array::from_fn(|i| sizes[i].as_f32());
+                        if let Some(app) = app_weak.upgrade() {
+                            app.update(cx, |app, cx| {
+                                app.set_message_column_widths(widths);
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .child(header_panel(
+                    saved[0],
+                    MESSAGE_COLUMN_WIDTHS_MIN[0],
+                    MESSAGE_COLUMN_WIDTHS_MAX[0],
+                    header_cell()
+                        .child(div().w(px(3.)))
+                        .child(div().w(px(8.)))
+                        .child(header_label(cx, muted, i18n::t("msg.col_time"))),
+                ))
+                .child(header_panel(
+                    saved[1],
+                    MESSAGE_COLUMN_WIDTHS_MIN[1],
+                    MESSAGE_COLUMN_WIDTHS_MAX[1],
+                    header_cell()
+                        .justify_center()
+                        .child(header_label(cx, muted, "↕")),
+                ))
+                .child(header_panel(
+                    saved[2],
+                    MESSAGE_COLUMN_WIDTHS_MIN[2],
+                    MESSAGE_COLUMN_WIDTHS_MAX[2],
+                    header_cell().child(header_label(cx, muted, i18n::t("msg.col_topic"))),
+                ))
+                .child(header_panel(
+                    saved[3],
+                    MESSAGE_COLUMN_WIDTHS_MIN[3],
+                    MESSAGE_COLUMN_WIDTHS_MAX[3],
+                    header_cell().child(header_label(cx, muted, i18n::t("msg.col_qos"))),
+                ))
+                .child(header_panel(
+                    saved[4],
+                    MESSAGE_COLUMN_WIDTHS_MIN[4],
+                    MESSAGE_COLUMN_WIDTHS_MAX[4],
+                    header_cell().justify_end().child(header_label(
+                        cx,
+                        muted,
+                        i18n::t("msg.col_size"),
+                    )),
+                ))
+                .child(header_panel(
+                    saved[5],
+                    MESSAGE_COLUMN_WIDTHS_MIN[5],
+                    MESSAGE_COLUMN_WIDTHS_MAX[5],
+                    header_cell().child(header_label(cx, muted, i18n::t("msg.col_payload"))),
+                )),
+        )
+}
+
+fn header_panel(width: f32, min: f32, max: f32, cell: gpui_kit::Div) -> ResizablePanel {
+    resizable_panel()
+        .size(px(width))
+        .size_range(px(min)..px(max))
+        .child(cell)
+}
+
+fn header_cell() -> gpui_kit::Div {
+    div()
+        .w_full()
+        .h_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .pr_2()
+}
+
+fn header_label(
+    cx: &Context<ConnectionView>,
+    muted: gpui_kit::Hsla,
+    text: &'static str,
+) -> gpui_kit::Div {
+    div()
         .text_xs()
+        .font_family(cx.theme().mono_font_family.clone())
         .text_color(muted)
-        // 与行首的 3px 订阅色条占位对齐
-        .child(div().w(px(3.)).flex_none())
-        .child(column_time().child(i18n::t("msg.col_time")))
-        .child(column_dir().child("↕"))
-        .child(column_topic().child(i18n::t("msg.col_topic")))
-        .child(column_qos().child(i18n::t("msg.col_qos")))
-        .child(column_size().child(i18n::t("msg.col_size")))
-        .child(column_preview().child(i18n::t("msg.col_payload")))
+        .child(text)
+}
+
+/// 当前生效的列宽：表头测量完成后以 ResizableState 的实时尺寸为准（拖动中
+/// 实时变化）；首帧/状态尚未测量时回落到持久化宽度。
+fn current_column_widths(view: &ConnectionView, cx: &App) -> [f32; 6] {
+    let sizes = view.columns_state.read(cx).sizes();
+    if sizes.len() == 6 && sizes.iter().any(|s| (s.as_f32() - 100.0).abs() > 0.01) {
+        std::array::from_fn(|i| sizes[i].as_f32())
+    } else {
+        view.with_app(cx, |app| app.message_column_widths())
+            .unwrap_or(MESSAGE_COLUMN_WIDTHS_DEFAULT)
+    }
 }
 
 /// 单行消息：时间/方向/主题/QoS/大小/负载预览，点击选中并打开详情。
 pub(super) fn render_row(
     cx: &gpui_kit::App,
     record: &MqttRecord,
+    widths: [f32; 6],
     selected: bool,
     sub_color: Option<f32>,
     show_millis: bool,
@@ -183,7 +288,6 @@ pub(super) fn render_row(
         .w_full()
         .h(px(ROW_HEIGHT))
         .px_2()
-        .gap_2()
         .items_center()
         .border_b_1()
         .border_color(border)
@@ -192,23 +296,29 @@ pub(super) fn render_row(
         .hover(move |row| row.bg(cx.theme().muted))
         // 左侧订阅色条：无订阅色时保持透明占位，保证列对齐
         .child(
-            div()
-                .w(px(3.))
-                .h(px(ROW_HEIGHT - 6.))
-                .rounded_full()
-                .when_some(sub_color, |bar, hue| bar.bg(hue_color(hue))),
+            row_cell(widths[0])
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(ROW_HEIGHT - 6.))
+                        .rounded_full()
+                        .when_some(sub_color, |bar, hue| bar.bg(hue_color(hue))),
+                )
+                .child(div().w(px(8.)).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(muted)
+                        .font_family(mono.clone())
+                        .child(format_time(record.timestamp, show_millis)),
+                ),
         )
         .child(
-            div()
-                .w(px(80.))
-                .flex_none()
-                .text_xs()
-                .text_color(muted)
-                .font_family(mono.clone())
-                .child(format_time(record.timestamp, show_millis)),
-        )
-        .child(
-            div().w(px(16.)).flex_none().flex().justify_center().child(
+            row_cell(widths[1]).justify_center().child(
                 gpui_kit::component::Icon::new(if received {
                     IconName::ArrowDown
                 } else {
@@ -219,50 +329,58 @@ pub(super) fn render_row(
             ),
         )
         .child(
-            column_topic()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_sm()
-                .font_family(mono.clone())
-                .when_some(sub_color, |t, hue| t.text_color(hue_color(hue)))
-                .child(record.topic.to_string()),
+            row_cell(widths[2]).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_sm()
+                    .font_family(mono.clone())
+                    .when_some(sub_color, |t, hue| t.text_color(hue_color(hue)))
+                    .child(record.topic.to_string()),
+            ),
         )
         .child(
-            div()
-                .w(px(30.))
-                .flex_none()
-                .text_xs()
-                .text_color(muted)
-                .font_family(mono.clone())
-                .child(format!("Q{}", record.qos)),
+            row_cell(widths[3]).child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .font_family(mono.clone())
+                    .child(format!("Q{}", record.qos)),
+            ),
         )
         .child(
-            div()
-                .w(px(52.))
-                .flex_none()
-                .text_xs()
-                .text_color(if record.payload_truncated {
-                    cx.theme().warning
-                } else {
-                    muted
-                })
-                .font_family(mono.clone())
-                // 与列头的右对齐保持一致，数字按个位对齐便于扫读
-                .text_right()
-                .child(if record.payload_truncated {
-                    format!("{}+ B", size_bytes)
-                } else {
-                    format!("{} B", size_bytes)
-                }),
+            row_cell(widths[4]).justify_end().child(
+                div()
+                    .text_xs()
+                    .text_color(if record.payload_truncated {
+                        cx.theme().warning
+                    } else {
+                        muted
+                    })
+                    .font_family(mono.clone())
+                    // 与列头的右对齐保持一致，数字按个位对齐便于扫读
+                    .text_right()
+                    .child(if record.payload_truncated {
+                        format!("{}+ B", size_bytes)
+                    } else {
+                        format!("{} B", size_bytes)
+                    }),
+            ),
         )
         .child(
-            column_preview()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_sm()
-                .text_color(muted)
-                .font_family(mono.clone())
-                .child(record.preview.to_string()),
+            row_cell(widths[5]).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_sm()
+                    .text_color(muted)
+                    .font_family(mono.clone())
+                    .child(record.preview.to_string()),
+            ),
         )
         .accessibility_id(label.clone())
         .aria_label(label)
@@ -280,35 +398,14 @@ pub(super) fn render_row(
         })
 }
 
-// ─── 列宽（列头与行共用） ─────────────────────────────────────────────────────
-
-/// 可伸缩列：`flex_basis(0)` 不能省。默认 `basis: auto` 会先按单元格内容
-/// 计算基础宽度，列头（短标签）与数据行（长主题/负载）因此得到不同的列边界，
-/// 表现为表头 QoS/大小/负载整体偏移。basis 归零后两边都只按 grow 因子分配。
-fn grow_column(grow: f32) -> gpui_kit::Div {
-    div().flex_grow(grow).flex_basis(px(0.)).min_w(px(0.))
-}
-
-fn column_time() -> gpui_kit::Div {
-    div().w(px(80.)).flex_none()
-}
-
-fn column_dir() -> gpui_kit::Div {
-    div().w(px(16.)).flex_none().flex().justify_center()
-}
-
-fn column_topic() -> gpui_kit::Div {
-    grow_column(1.2)
-}
-
-fn column_qos() -> gpui_kit::Div {
-    div().w(px(30.)).flex_none()
-}
-
-fn column_size() -> gpui_kit::Div {
-    div().w(px(52.)).flex_none().text_right()
-}
-
-fn column_preview() -> gpui_kit::Div {
-    grow_column(2.0)
+/// 数据行的列单元：固定宽度（含右侧 8px 间距），与列头分栏宽度一一对应。
+fn row_cell(width: f32) -> gpui_kit::Div {
+    div()
+        .w(px(width))
+        .flex_none()
+        .min_w(px(0.))
+        .h_full()
+        .flex()
+        .items_center()
+        .pr_2()
 }

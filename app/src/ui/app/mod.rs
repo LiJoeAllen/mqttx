@@ -63,12 +63,31 @@ pub(crate) const PRESETS_LIST_WIDTH_MAX: f32 = 380.;
 pub(crate) const ALIYUN_LIST_WIDTH_DEFAULT: f32 = 160.;
 pub(crate) const ALIYUN_LIST_WIDTH_MIN: f32 = 110.;
 pub(crate) const ALIYUN_LIST_WIDTH_MAX: f32 = 300.;
+/// 消息流列宽（时间 / 方向 / 主题 / QoS / 大小 / 负载），含单元格右侧间距。
+pub(crate) const MESSAGE_COLUMN_WIDTHS_DEFAULT: [f32; 6] = [104., 24., 150., 36., 56., 210.];
+pub(crate) const MESSAGE_COLUMN_WIDTHS_MIN: [f32; 6] = [90., 22., 60., 32., 48., 60.];
+pub(crate) const MESSAGE_COLUMN_WIDTHS_MAX: [f32; 6] = [240., 80., 1200., 120., 220., 1600.];
 
 fn clamp_width(value: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
     value
         .filter(|v| v.is_finite())
         .unwrap_or(default)
         .clamp(min, max)
+}
+
+fn normalize_message_column_widths(values: Option<Vec<f32>>) -> [f32; 6] {
+    let mut out = MESSAGE_COLUMN_WIDTHS_DEFAULT;
+    if let Some(values) = values {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = clamp_width(
+                values.get(i).copied(),
+                MESSAGE_COLUMN_WIDTHS_DEFAULT[i],
+                MESSAGE_COLUMN_WIDTHS_MIN[i],
+                MESSAGE_COLUMN_WIDTHS_MAX[i],
+            );
+        }
+    }
+    out
 }
 /// 引擎 → UI 的事件队列容量（有界，见 `MqttEngine::emit` 的丢弃策略）
 const EVENT_QUEUE_CAPACITY: usize = 1024;
@@ -176,6 +195,8 @@ pub struct MqttXApp {
     detail_width: f32,
     presets_list_width: f32,
     aliyun_list_width: f32,
+    /// 消息流六列宽度（逻辑像素）
+    message_column_widths: [f32; 6],
     /// 侧栏 ↔ 主区分栏状态（拖拽中由组件维护）
     sidebar_resize: Entity<ResizableState>,
     /// 上次窗口帧（大小/位置/最大化），bounds 观察器更新，随 ui-state 落盘
@@ -771,6 +792,7 @@ impl MqttXApp {
                 ALIYUN_LIST_WIDTH_MIN,
                 ALIYUN_LIST_WIDTH_MAX,
             ),
+            message_column_widths: normalize_message_column_widths(ui_state.message_column_widths),
             sidebar_resize,
             // 初始值取持久化的上次窗口帧：用户未拖动/缩放时（观察器未触发）
             // 落盘不得把它抹掉

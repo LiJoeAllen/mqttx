@@ -287,6 +287,9 @@ pub struct UiState {
     pub presets_list_width: Option<f32>,
     #[serde(default)]
     pub aliyun_list_width: Option<f32>,
+    /// 消息流列宽：时间/方向/主题/QoS/大小/负载（逻辑像素，None = 默认）
+    #[serde(default)]
+    pub message_column_widths: Option<Vec<f32>>,
 }
 
 /// 窗口帧：原点 + 大小（逻辑像素）+ 是否最大化。
@@ -709,6 +712,7 @@ mod tests {
         assert_eq!(old.detail_width, None);
         assert_eq!(old.presets_list_width, None);
         assert_eq!(old.aliyun_list_width, None);
+        assert_eq!(old.message_column_widths, None);
 
         let state = UiState {
             sidebar_width: Some(300.0),
@@ -716,6 +720,7 @@ mod tests {
             detail_width: Some(360.0),
             presets_list_width: Some(240.0),
             aliyun_list_width: Some(200.0),
+            message_column_widths: Some(vec![90.0, 24.0, 200.0, 38.0, 60.0, 250.0]),
             ..Default::default()
         };
         let json = serde_json::to_string(&state).unwrap();
@@ -725,5 +730,9 @@ mod tests {
         assert_eq!(back.detail_width, Some(360.0));
         assert_eq!(back.presets_list_width, Some(240.0));
         assert_eq!(back.aliyun_list_width, Some(200.0));
+        assert_eq!(
+            back.message_column_widths,
+            Some(vec![90.0, 24.0, 200.0, 38.0, 60.0, 250.0])
+        );
     }
 }
