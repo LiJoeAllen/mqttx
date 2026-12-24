@@ -1,5 +1,6 @@
 //! 右侧详情面板：选中消息的完整负载、元信息、v5 属性与复制操作。
 
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonGroup};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, v_flex};
@@ -254,10 +255,13 @@ pub(super) fn render_detail(
                     .font_family(mono.clone())
                     .text_xs()
                     .overflow_hidden()
-                    .child(kv),
+                    .child(SelectableText::new(
+                        SharedString::from(format!("detail-props-user-{seq}")),
+                        kv,
+                    )),
             );
     }
-    for (label, value) in [
+    for (idx, (label, value)) in [
         ("Content-Type", record.content_type.clone()),
         ("Response Topic", record.response_topic.clone()),
         ("Correlation Data", record.correlation_data.clone()),
@@ -271,14 +275,20 @@ pub(super) fn render_detail(
             i18n::t("sub.identifier_field"),
             record.subscription_identifier.map(|v| v.to_string()),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if let Some(v) = value {
             props = props.child(
                 h_flex()
                     .gap_1()
                     .text_xs()
                     .child(div().text_color(muted).child(format!("{label}:")))
-                    .child(div().font_family(mono.clone()).child(v)),
+                    .child(div().font_family(mono.clone()).child(SelectableText::new(
+                        SharedString::from(format!("detail-props-value-{seq}-{idx}")),
+                        v,
+                    ))),
             );
         }
     }
@@ -314,7 +324,10 @@ pub(super) fn render_detail(
                 .overflow_y_scrollbar()
                 .font_family(mono.clone())
                 .text_sm()
-                .child(SharedString::from(detail_text)),
+                .child(SelectableText::new(
+                    SharedString::from(format!("detail-payload-{seq}")),
+                    detail_text,
+                )),
         )
         .when(
             !record.user_properties.is_empty() || has_v5_props(record),
